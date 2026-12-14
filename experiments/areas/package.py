@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 Z = 20
 MIN_VALID_SHARE = 0.25
 WORKERS = 4
+OFF_IMAGE_CODES = (403, 404, 410)  # what a tile server answers for a tile off the image
 SPLIT_NAMES = {"train": "train", "val": "validation", "test": "test", "drop": "drop"}
 IMAGE_TYPE = pa.struct([("bytes", pa.binary())])
 
@@ -117,8 +118,10 @@ def _select_images(spec: AreaSpec, aoi: shapely.Geometry | None, fetch: Fetch) -
 def _fetch_tile(url: str, fetch: Fetch) -> bytes | None:
     try:
         return fetch(url)
-    except (urllib.error.URLError, OSError):
-        return None  # the tile server answers 404 off the image
+    except urllib.error.HTTPError as error:
+        if error.code in OFF_IMAGE_CODES:
+            return None
+        raise  # a server error or timeout is not "no imagery": do not shrink the area quietly
 
 
 def _best_tile(xyz, candidates: list[tuple[str, str]], fetch: Fetch) -> tuple[bytes, float, str] | None:

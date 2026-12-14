@@ -7,13 +7,13 @@ import pyarrow.parquet as pq
 import pytest
 import shapely
 from PIL import Image
-from shapely.geometry import mapping
+from shapely.geometry import mapping, shape
 
 from experiments.areas.package import AREAS, AreaSpec, aoi_tiles, package_area, pick_tile
 from experiments.areas.sources import oam_images, osm_trees, tm_aoi, tms_url
 from experiments.converters.hot import SPLITS, convert
 from experiments.label_study.hot import read_hot
-from fair_trees.georef import tile_bounds_4326
+from fair_trees.georef import parse_oam_name, tile_bounds_4326
 
 AOI_BOX = (39.300, -5.730, 39.3068, -5.7232)  # about 20 x 20 z20 tiles
 UUID = "https://oin-hotosm.s3.amazonaws.com/folder1/0/file1.tif"
@@ -100,7 +100,7 @@ def _spec():
     return AreaSpec("fake", "EPSG:32737", (1,), ("img1",), (39.2, -5.8, 39.4, -5.6), None)
 
 
-def _fake_fetch():
+def _fake_fetch(extra_trees=()):
     aoi = shapely.box(*AOI_BOX)
     footprint = mapping(shapely.box(39.2, -5.8, 39.4, -5.6))
     tiles = aoi_tiles(aoi)
@@ -111,6 +111,16 @@ def _fake_fetch():
         w, s, e, n = tile_bounds_4326(x, y, z)
         tags = {"natural": "tree", "diameter_crown": "4"}
         elements.append({"type": "node", "id": 100 + i, "lon": (w + e) / 2, "lat": (s + n) / 2, "tags": tags})
+    for osm_id, lon, lat in extra_trees:
+        elements.append(
+            {
+                "type": "node",
+                "id": osm_id,
+                "lon": lon,
+                "lat": lat,
+                "tags": {"natural": "tree", "diameter_crown": "4"},
+            }
+        )
     elements.append({"type": "node", "id": 7, "lon": 41.0, "lat": -5.7, "tags": {"natural": "tree"}})
 
     def fetch(url, data=None):
@@ -147,12 +157,29 @@ def test_package_round_trips_through_read_hot(tmp_path):
     assert json.loads((tmp_path / "package.json").read_text())["trees"] == stats["trees"]
 
 
+def _drop_tile_edge_point(data):
+    """A point 0.5 m inside a drop tile, by its east edge when the tile there is train or validation."""
+    split = dict(zip(data.tiles["tile_id"], data.tiles["split"], strict=True))
+    for tile_id in sorted(t for t, s in split.items() if s == "drop"):
+        x, y, z = parse_oam_name(f"{tile_id}.png")
+        if split.get(f"OAM-{x + 1}-{y}-{z}") in ("train", "validation"):
+            west, south, east, north = tile_bounds_4326(x, y, z)
+            return east - 0.5 / 111_320, (south + north) / 2
+    raise AssertionError("no drop tile next to a train or validation tile")
+
+
 def test_package_marks_trees_on_dropped_tiles(tmp_path):
     fetch, _, _ = _fake_fetch()
+    package_area(_spec(), tmp_path / "first", fetch=fetch)
+    lon, lat = _drop_tile_edge_point(
+        read_hot(tmp_path / "first/labels.parquet", tmp_path / "first/tiles.parquet")
+    )
+
+    fetch, _, _ = _fake_fetch(extra_trees=[(999_999, lon, lat)])
     package_area(_spec(), tmp_path / "pkg", fetch=fetch)
     data = read_hot(tmp_path / "pkg/labels.parquet", tmp_path / "pkg/tiles.parquet")
-    dropped = data.trees[data.trees["split"] == "drop"]
-    assert len(dropped) and set(data.tiles["split"]) >= {"train", "test", "drop"}
+    assert data.trees.set_index("osm_id").loc[999_999, "split"] == "drop"
+    assert set(data.tiles["split"]) >= {"train", "test", "drop"}
     drop_ids = set(data.tiles.query("split == 'drop'")["tile_id"])
     assert set(pq.read_table(tmp_path / "pkg/data/drop.parquet")["tile_id"].to_pylist()) == drop_ids
 
@@ -161,8 +188,32 @@ def test_package_marks_trees_on_dropped_tiles(tmp_path):
         return [(r["tile_id"], r["image"]["bytes"]) for r in table]
 
     stats = convert(data, images, tmp_path / "regions", splits=SPLITS)
-    # a drop-tile tree is no label of a region (it would be an other_split ignore square if one reached it)
     assert stats["boxes"] == data.trees["split"].isin(["train", "validation"]).sum()
+    point = shapely.Point(lon, lat)
+    ignored, labelled = [], []
+    for region in (tmp_path / "regions").glob("*/"):
+        if region.is_dir():
+            for name, found in (("ignore", ignored), ("labels", labelled)):
+                features = json.loads((region / f"{name}.geojson").read_text())["features"]
+                found += [
+                    f["properties"] for f in features if shape(f["geometry"]).buffer(1e-9).contains(point)
+                ]
+    assert {"reason": "other_split"} in ignored
+    assert labelled == []  # on no region's labels, not even of the neighbouring tile
+
+
+def test_package_fails_on_a_server_error_but_skips_missing_tiles(tmp_path):
+    fetch, _, _ = _fake_fetch()
+
+    def flaky(url, data=None):
+        if "tiles.openaerialmap.org" in url:
+            raise urllib.error.HTTPError(url, 500, "boom", {}, None)
+        return fetch(url, data)
+
+    with pytest.raises(urllib.error.HTTPError):
+        package_area(_spec(), tmp_path / "flaky", fetch=flaky)
+    stats = package_area(_spec(), tmp_path / "ok", fetch=fetch)  # 404s in the fake: skipped, not an error
+    assert stats["tiles_skipped_nodata"] > 0
 
 
 def test_areas_match_the_plan():
