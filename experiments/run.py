@@ -15,6 +15,8 @@ import dataclasses
 import hashlib
 import json
 import logging
+import math
+import random
 import subprocess
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
@@ -33,7 +35,15 @@ DATA_ROOT = Path("/content/data")
 TMP_ROOT = Path("/content/tmp")
 BENCHMARK = Path(__file__).parent / "benchmark.json"
 
-CONFIG_KEYS = ("weights", "sources", "hyperparameters", "val", "mlflow")
+CONFIG_KEYS = (
+    "weights",
+    "sources",
+    "hyperparameters",
+    "val",
+    "mlflow",
+    "train_fraction",
+    "train_fraction_seed",
+)
 REQUIRED_KEYS = ("weights", "sources")
 DEFAULT_VAL = {"zooms": [20, 19], "max_regions": None, "window_m": 40.0, "group_window_m": 120.0}
 # the label study's crown-merge setting, the group baseline for a tree-only model
@@ -60,7 +70,20 @@ def load_config(path: Path) -> dict:
     conf["val"] = {**DEFAULT_VAL, **(conf.get("val") or {})}
     _check_max_regions(path, conf["val"]["max_regions"])
     conf.setdefault("mlflow", True)
+    _check_train_fraction(path, conf)
     return conf
+
+
+def _check_train_fraction(path: Path, conf: Mapping) -> None:
+    """``train_fraction`` is a number in (0, 1] and ``train_fraction_seed`` an int; both optional."""
+    fraction = conf.get("train_fraction")
+    if "train_fraction" in conf and (
+        isinstance(fraction, bool) or not isinstance(fraction, int | float) or not 0 < fraction <= 1
+    ):
+        raise ValueError(f"{path}: train_fraction must be a number in (0, 1], got {fraction!r}")
+    seed = conf.get("train_fraction_seed")
+    if "train_fraction_seed" in conf and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise ValueError(f"{path}: train_fraction_seed must be an int, got {seed!r}")
 
 
 def _check_max_regions(path: Path, value) -> None:
@@ -116,12 +139,16 @@ def _regions(conf: Mapping, data_root: Path) -> tuple[list, list]:
     """(train, val) regions of the configured sources; val sorted by id and cut to ``max_regions``.
 
     An int ``max_regions`` cuts the pooled list; a mapping ``{source: n}`` keeps the first ``n`` val regions
-    (by id) of each named source and all of the others.
+    (by id) of each named source and all of the others. ``train_fraction`` keeps the first
+    ``ceil(fraction * n)`` train regions of a permutation of the sorted train ids seeded by
+    ``train_fraction_seed`` (default 0), so a smaller fraction is a subset of a larger one.
     """
     from fair_trees.dataset import load_regions
 
     regions = [r for s in conf["sources"] for r in load_regions(Path(data_root) / s)]
     train = [r for r in regions if r.split == "train"]
+    if "train_fraction" in conf:
+        train = _train_subset(train, conf["train_fraction"], conf.get("train_fraction_seed", 0))
     val = sorted((r for r in regions if r.split == "val"), key=lambda r: r.id)
     max_regions = conf["val"]["max_regions"]
     if isinstance(max_regions, Mapping):
@@ -135,6 +162,14 @@ def _regions(conf: Mapping, data_root: Path) -> tuple[list, list]:
     elif max_regions is not None:
         val = val[:max_regions]
     return train, val
+
+
+def _train_subset(train: list, fraction: float, seed: int) -> list:
+    """The ``ceil(fraction * n)`` train regions ranked first by a seeded permutation of the sorted ids."""
+    ids = sorted(r.id for r in train)
+    random.Random(seed).shuffle(ids)
+    keep = set(ids[: math.ceil(round(fraction * len(ids), 9))])
+    return [r for r in train if r.id in keep]
 
 
 def _manifests(conf: Mapping, data_root: Path) -> dict[str, str]:
@@ -242,7 +277,8 @@ def main(
             Path(drive_root) / "mlruns", MLFLOW_EXPERIMENT, env_path, {"run_id": run_id, **conf}
         )
     train_regions, val_regions = _regions(conf, data_root)
-    logger.info(f"{run_id}: {len(train_regions)} train and {len(val_regions)} val regions")
+    fraction = f" (train_fraction {conf['train_fraction']})" if "train_fraction" in conf else ""
+    logger.info(f"{run_id}: {len(train_regions)} train{fraction} and {len(val_regions)} val regions")
     return fair_trees.train.train(
         cfg,
         train_regions,

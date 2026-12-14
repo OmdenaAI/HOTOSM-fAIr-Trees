@@ -1,5 +1,6 @@
 import csv
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -372,6 +373,49 @@ def test_load_config_validates_max_regions(tmp_path, bad):
     p = tmp_path / "c.yaml"
     p.write_text(CONFIG.replace("max_regions: null", f"max_regions: {bad}"))
     with pytest.raises(ValueError, match="max_regions"):
+        run.load_config(p)
+
+
+def _fraction_conf(fraction, seed=None):
+    conf = {"sources": ["neon"], "val": {**run.DEFAULT_VAL}, "train_fraction": fraction}
+    if seed is not None:
+        conf["train_fraction_seed"] = seed
+    return conf
+
+
+def test_train_fraction_nests_and_keeps_val(write_region, tmp_path):
+    root = tmp_path / "data"
+    for i in range(10):
+        write_region(f"t{i}", tiles=((2 * i, 0),), root=root / "neon", source="neon")
+    write_region("v1", tiles=((40, 0),), root=root / "neon", source="neon", split="val")
+
+    def ids(regions):
+        return {r.id for r in regions}
+
+    t25, v25 = run._regions(_fraction_conf(0.25), root)
+    t50, v50 = run._regions(_fraction_conf(0.5), root)
+    t100, v100 = run._regions(_fraction_conf(1.0), root)
+    assert ids(t25) <= ids(t50) <= ids(t100)
+    assert len(t25) == math.ceil(0.25 * len(t100)) == 3 and len(t50) == 5 and len(t100) == 10
+    assert ids(v25) == ids(v50) == ids(v100) == {"v1"}
+    assert ids(run._regions(_fraction_conf(0.25), root)[0]) == ids(t25)
+    assert ids(run._regions(_fraction_conf(0.25, seed=1), root)[0]) != ids(t25)
+    absent = {"sources": ["neon"], "val": {**run.DEFAULT_VAL}}
+    assert [r.id for r in run._regions(absent, root)[0]] == [r.id for r in t100]
+
+
+@pytest.mark.parametrize("bad", ["0", "1.5", "-0.2", "true", "x"])
+def test_train_fraction_out_of_range_rejected(tmp_path, bad):
+    p = tmp_path / "c.yaml"
+    p.write_text(CONFIG + f"train_fraction: {bad}\n")
+    with pytest.raises(ValueError, match="train_fraction"):
+        run.load_config(p)
+
+
+def test_train_fraction_seed_must_be_an_int(tmp_path):
+    p = tmp_path / "c.yaml"
+    p.write_text(CONFIG + "train_fraction: 0.5\ntrain_fraction_seed: 1.5\n")
+    with pytest.raises(ValueError, match="train_fraction_seed"):
         run.load_config(p)
 
 
