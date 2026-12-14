@@ -99,8 +99,9 @@ def _summary(rows: Sequence[dict]) -> dict:
     }
 
 
-def decode_trees(run_fn, units: Sequence, params) -> list:
-    """Each unit's tree detections at ``DECODE_THRESHOLD``, those centred in its ignore mask dropped."""
+def decode_trees(run_fn, units: Sequence, params, *, drop_ignored: bool = True) -> list:
+    """Each unit's tree detections at ``DECODE_THRESHOLD``, those centred in its ignore mask dropped
+    unless ``drop_ignored`` is False."""
     from fair_trees.evaluate import DECODE_THRESHOLD, _drop_ignored
     from fair_trees.serve import predict_mosaic_classes
 
@@ -108,7 +109,7 @@ def decode_trees(run_fn, units: Sequence, params) -> list:
     out = []
     for u in units:
         dets = predict_mosaic_classes(run_fn, u.mosaic, low, (0,))[0]
-        if u.ignore_mask is not None:
+        if drop_ignored and u.ignore_mask is not None:
             dets = _drop_ignored(dets, np.asarray(u.ignore_mask, bool))
         out.append(dets)
     return out
@@ -171,9 +172,12 @@ def check_units(
     }
 
 
-def run_units(run_id: str, *, part: str = "val", drive_root=None, data_root=None, benchmark=None):
-    """(run folder, val params, tree units of ``part``, run function of ``best.pt``, picked tree threshold):
-    ``part`` is the run's val regions or a frozen benchmark region part."""
+def run_units(
+    run_id: str, *, part: str = "val", drive_root=None, data_root=None, benchmark=None, weights=None
+):
+    """(run folder, val params, tree units of ``part``, run function of ``weights`` (default the run's
+    ``best.pt``), picked tree threshold of those weights): ``part`` is the run's val regions or a frozen
+    benchmark region part."""
     from experiments import run
     from fair_trees.evaluate import PRIOR_THRESHOLD, region_units
     from fair_trees.export import checkpoint_thresholds
@@ -191,7 +195,7 @@ def run_units(run_id: str, *, part: str = "val", drive_root=None, data_root=None
         if not found:
             raise ValueError(f"{part}: not a staged part of {benchmark}")
         units = found[0]
-    weights = out_dir / "best.pt"
+    weights = Path(weights) if weights else out_dir / "best.pt"
     threshold = (checkpoint_thresholds(weights) or {}).get("tree", PRIOR_THRESHOLD[1])
     return out_dir, params, units, run._run_fn(weights, None), threshold
 
