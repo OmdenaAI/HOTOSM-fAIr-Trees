@@ -91,6 +91,43 @@ def test_compare_point_scores_pairs_units():
         assert lo <= 0 <= hi
 
 
+def test_compare_point_scores_has_the_direction_of_b_minus_a():
+    worse = {"a": [5, 5, 5], "b": [4, 6, 6], "c": [6, 4, 4]}
+    better = {"a": [8, 2, 2], "b": [7, 3, 3], "c": [9, 1, 1]}
+    out = compare_point_scores({"before": {"units": worse}}, {"before": {"units": better}}, n_boot=200)
+    assert out["before"]["delta"] > 0 and out["before"]["ci95"][0] > 0
+    assert list(out) == ["before"]
+
+
+def test_run_point_score_on_a_run_folder_without_a_config(tmp_path, monkeypatch):
+    import json
+
+    from experiments import point_score, recall_check, run
+
+    drive = tmp_path / "drive"
+    (drive / "runs" / "zero").mkdir(parents=True)
+    unit = _unit()
+    seen = {}
+    monkeypatch.setattr(run, "load_config", lambda path: seen.setdefault("config", path) and {"val": {}})
+    monkeypatch.setattr(run, "val_params", lambda conf: "params")
+    monkeypatch.setattr(run, "_benchmark_parts", lambda b, d: iter([("area-test", {}, [unit], [])]))
+    monkeypatch.setattr(run, "_run_fn", lambda weights, device: seen.setdefault("weights", weights))
+    monkeypatch.setattr(
+        recall_check, "decode_trees", lambda fn, units, params, **kw: [_dets([[15, 15, 25, 25]], [0.9])]
+    )
+    pts = np.array([_point(20, 20)])
+    monkeypatch.setattr(point_score, "load_test_points", lambda pkg, csv: (pts, pts))
+    weights, config = tmp_path / "v020" / "best.pt", tmp_path / "area.yaml"
+    result = point_score.run_point_score(
+        "zero", "area-test", tmp_path, relabeled=tmp_path / "r.csv", weights=weights, config=config,
+        drive_root=drive, data_root=tmp_path, benchmark=tmp_path / "b.json",
+    )  # fmt: skip
+    assert seen == {"config": config, "weights": weights}
+    assert result["before"]["tp"] == 1 and result["after"]["tp"] == 1
+    assert result["weights"] == str(weights) and result["config"] == str(config)
+    assert json.loads((drive / "runs" / "zero" / "point_score_area-test.json").read_text()) == result
+
+
 def test_test_points_keeps_test_trees_and_relabeled_boxes(tmp_path):
     gpd = pytest.importorskip("geopandas")
     from shapely.geometry import Point

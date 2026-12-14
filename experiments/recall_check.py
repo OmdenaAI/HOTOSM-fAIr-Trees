@@ -173,11 +173,21 @@ def check_units(
 
 
 def run_units(
-    run_id: str, *, part: str = "val", drive_root=None, data_root=None, benchmark=None, weights=None
+    run_id: str,
+    *,
+    part: str = "val",
+    drive_root=None,
+    data_root=None,
+    benchmark=None,
+    weights=None,
+    config: Path | None = None,
 ):
     """(run folder, val params, tree units of ``part``, run function of ``weights`` (default the run's
     ``best.pt``), picked tree threshold of those weights): ``part`` is the run's val regions or a frozen
-    benchmark region part."""
+    benchmark region part.
+
+    ``config`` is the run config to use instead of the run folder's stored one (for a run that only holds an
+    evaluation, such as a zero-shot one)."""
     from experiments import run
     from fair_trees.evaluate import PRIOR_THRESHOLD, region_units
     from fair_trees.export import checkpoint_thresholds
@@ -185,7 +195,7 @@ def run_units(
     drive_root = Path(drive_root or run.DRIVE_ROOT)
     data_root = Path(data_root or run.DATA_ROOT)
     out_dir = drive_root / "runs" / run_id
-    conf = run._stored_config(out_dir / "config.json")
+    conf = run.load_config(config) if config is not None else run._stored_config(out_dir / "config.json")
     params = run.val_params(conf)
     if part == "val":
         units = region_units(run._regions(conf, data_root)[1], zooms=conf["val"]["zooms"])

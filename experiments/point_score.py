@@ -1,6 +1,6 @@
 """A run's tree boxes scored against the OSM points themselves, before and after annotation.
 
-    python -m experiments.point_score RUN_ID PART PACKAGE_DIR [--relabeled CSV] [--weights PT]
+    python -m experiments.point_score RUN_ID PART PACKAGE_DIR [--relabeled CSV] [--weights PT] [--config YAML]
 
 ``PACKAGE_DIR`` holds the area package's ``labels.parquet``. A detection is a hit when its box covers a test
 OSM tree point (one box per point, one point per box); a point no box covers is a miss.
@@ -10,7 +10,8 @@ OSM tree point (one box per point, one point per box); a point no box covers is 
   centred in a unit's ignore mask (unmapped crowns) dropped, and points inside the mask left out.
 
 Each unit is decoded once at the picked tree threshold of ``--weights`` (default the run's ``best.pt``; the
-val params of the run either way). Writes ``runs/<RUN_ID>/point_score_<PART>.json`` with per-unit counts.
+val params of the run's stored config, or ``--config`` for a run folder without one).
+Writes ``runs/<RUN_ID>/point_score_<PART>.json`` with per-unit counts, the weights and the config used.
 """
 
 import argparse
@@ -131,6 +132,7 @@ def run_point_score(
     *,
     relabeled: Path | None = None,
     weights: Path | None = None,
+    config: Path | None = None,
     drive_root=None,
     data_root=None,
     benchmark=None,
@@ -140,15 +142,25 @@ def run_point_score(
     from fair_trees.decode import filter_score
 
     out_dir, params, units, run_fn, threshold = run_units(
-        run_id, part=part, drive_root=drive_root, data_root=data_root, benchmark=benchmark, weights=weights
+        run_id,
+        part=part,
+        drive_root=drive_root,
+        data_root=data_root,
+        benchmark=benchmark,
+        weights=weights,
+        config=config,
     )
     if not units:
         raise ValueError(f"{run_id} {part}: no units; stage the part's sources")
     before, after = load_test_points(package_dir, relabeled)
     kept = [filter_score(d, threshold) for d in decode_trees(run_fn, units, params, drop_ignored=False)]
-    result = {"run_id": run_id, "part": part, "threshold": float(threshold)} | score_units(
-        units, kept, before, after
-    )
+    result = {
+        "run_id": run_id,
+        "part": part,
+        "weights": str(Path(weights) if weights else out_dir / "best.pt"),
+        "config": str(config) if config else "stored",
+        "threshold": float(threshold),
+    } | score_units(units, kept, before, after)
     (out_dir / f"point_score_{part}.json").write_text(json.dumps(result, indent=2))
     return result
 
@@ -176,9 +188,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("package_dir", type=Path)
     parser.add_argument("--relabeled", type=Path, default=None)
     parser.add_argument("--weights", type=Path, default=None)
+    parser.add_argument("--config", type=Path, default=None)
     args = parser.parse_args(argv)
     result = run_point_score(
-        args.run_id, args.part, args.package_dir, relabeled=args.relabeled, weights=args.weights
+        args.run_id,
+        args.part,
+        args.package_dir,
+        relabeled=args.relabeled,
+        weights=args.weights,
+        config=args.config,
     )
     for stage in STAGES:
         if stage in result:
