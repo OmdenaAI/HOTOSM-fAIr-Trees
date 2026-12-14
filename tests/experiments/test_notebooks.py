@@ -27,6 +27,8 @@ REQUIRED = {
         "git clone",
         "GITHUB_TOKEN",
         "experiments.converters.hot",
+        "read_unmapped",
+        "AREAS[AREA].utm",
         "REVISION",
         "iter_batches",
         "resolve_biome_fn",
@@ -60,6 +62,9 @@ REQUIRED = {
         "run_small_crowns",
         "run_gold_score",
         "run_overlap_check",
+        "run_point_score",
+        "compare_point_scores",
+        "point_compare_",
         "flush_and_unmount",
     ],
     "colab_convert_oamtcd.ipynb": [
