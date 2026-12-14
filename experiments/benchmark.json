@@ -1,5 +1,27 @@
 {
   "parts": {
+    "chattogram-test": {
+      "data_dir": "chattogram-test",
+      "frozen_on": "2026-12-14",
+      "kind": "regions",
+      "split": "test",
+      "unit_ids": [
+        "hot-test-98955-57195-0",
+        "hot-test-98955-57197-0",
+        "hot-test-98956-57200-0",
+        "hot-test-98957-57195-0",
+        "hot-test-98957-57196-0",
+        "hot-test-98957-57197-0",
+        "hot-test-98959-57197-0",
+        "hot-test-98959-57198-0"
+      ],
+      "unit_ids_sha256": "74101792169172b1919224d87ef4c1f25bd69bd28cadcabfbb5bc2d5b15a23a5",
+      "window_m": 60.0,
+      "zooms": [
+        20,
+        19
+      ]
+    },
     "hot-test": {
       "data_dir": "hot-test",
       "frozen_on": "2026-11-01",
@@ -92,6 +114,42 @@
         "hot-test-30373-31225-0"
       ],
       "unit_ids_sha256": "52377cbb8c6810270a480f261359df25815b1f61e8c01b3714f5fdaa49842e2d",
+      "window_m": 60.0,
+      "zooms": [
+        20,
+        19
+      ]
+    },
+    "kakuma-test": {
+      "data_dir": "kakuma-test",
+      "frozen_on": "2026-12-14",
+      "kind": "regions",
+      "split": "test",
+      "unit_ids": [
+        "hot-test-78210-64164-0",
+        "hot-test-78212-64162-0",
+        "hot-test-78213-64163-0",
+        "hot-test-78213-64165-0",
+        "hot-test-78214-64161-0",
+        "hot-test-78215-64161-0",
+        "hot-test-78216-64166-0",
+        "hot-test-78217-64161-0",
+        "hot-test-78217-64162-0",
+        "hot-test-78217-64164-0",
+        "hot-test-78222-64184-0",
+        "hot-test-78223-64182-0",
+        "hot-test-78223-64184-0",
+        "hot-test-78225-64179-0",
+        "hot-test-78225-64186-0",
+        "hot-test-78226-64186-0",
+        "hot-test-78227-64183-0",
+        "hot-test-78227-64187-0",
+        "hot-test-78228-64183-0",
+        "hot-test-78228-64184-0",
+        "hot-test-78230-64185-0",
+        "hot-test-78231-64183-0"
+      ],
+      "unit_ids_sha256": "dbd811bd556b848a0892a4ee175a597f4d0bdd7cc2941b8d6b01f13322ddb2ce",
       "window_m": 60.0,
       "zooms": [
         20,
@@ -306,6 +364,37 @@
         "WREF_084_2019"
       ],
       "unit_ids_sha256": "2b423ae22ff16804f6361aedc48bea97a3f87bfd509003eb303e9d9ab533bab5"
+    },
+    "nungwi-test": {
+      "data_dir": "nungwi-test",
+      "frozen_on": "2026-12-14",
+      "kind": "regions",
+      "split": "test",
+      "unit_ids": [
+        "hot-test-79841-67623-0",
+        "hot-test-79841-67624-0",
+        "hot-test-79841-67627-0",
+        "hot-test-79842-67627-0",
+        "hot-test-79844-67623-0",
+        "hot-test-79844-67628-0",
+        "hot-test-79845-67623-0",
+        "hot-test-79845-67627-0",
+        "hot-test-79845-67629-0",
+        "hot-test-79846-67622-0",
+        "hot-test-79847-67625-0",
+        "hot-test-79847-67628-0",
+        "hot-test-79847-67629-0",
+        "hot-test-79848-67623-0",
+        "hot-test-79848-67629-0",
+        "hot-test-79849-67625-0",
+        "hot-test-79849-67626-0"
+      ],
+      "unit_ids_sha256": "2efbacec85e30ef2e7fbd3321a8cd53d25162cd963309ae8c9e89313cc22a2f2",
+      "window_m": 60.0,
+      "zooms": [
+        20,
+        19
+      ]
     },
     "oamtcd": {
       "data_dir": "oamtcd",
