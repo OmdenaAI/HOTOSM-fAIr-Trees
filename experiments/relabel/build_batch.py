@@ -1,8 +1,10 @@
 """Pick whole HOT scoring units of one split (seeded order) up to N trees outside groups, write a 20 m crop per
 tree + items.json (point, neighbour points) + 4-up gridded sheets for hand annotation.
 usage: python -m experiments.relabel.build_batch HOT_RAW OUT_DIR SPLIT N_TREES SEED ID_PREFIX [DONE_ITEMS_JSON ...]
-Units listed in any DONE_ITEMS_JSON are skipped."""
-import io, json, math, sys
+Units listed in any DONE_ITEMS_JSON are skipped.
+Env RAW_LAYOUT=package reads a packaged area (RAW/labels.parquet, RAW/tiles.parquet) instead of HOT's stac/project-50661;
+SPLIT `all` then takes every tile split, `drop` included."""
+import io, json, math, os, sys
 import numpy as np, pyarrow.parquet as pq
 from PIL import Image, ImageDraw, ImageEnhance
 from experiments.label_study.hot import read_hot, split_units
@@ -10,11 +12,13 @@ from experiments.gold_crowns import crop_window, window_tiles, assemble, TILE_PX
 from fair_trees.preprocess import parse_oam_name
 RAW, OUT, SPLIT, N = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]); SEED = int(sys.argv[5]); PREFIX = sys.argv[6]
 DONE = {u for f in sys.argv[7:] for u in json.load(open(f))['units']}
-d = read_hot(f'{RAW}/stac/project-50661/labels.parquet', f'{RAW}/stac/project-50661/tiles.parquet')
+META = RAW if os.environ.get('RAW_LAYOUT') == 'package' else f'{RAW}/stac/project-50661'
+d = read_hot(f'{META}/labels.parquet', f'{META}/tiles.parquet')
 hs = {'val': 'validation'}.get(SPLIT, SPLIT)
+every = SPLIT == 'all' and META == RAW
 trees = d.trees.copy(); ing = np.zeros(len(trees), bool); ing[d.groups.sindex.query(trees.geometry, predicate='within')[0]] = True
 trees['in_group'] = ing
-tiles = d.tiles[d.tiles['split'] == hs]
+tiles = d.tiles if every else d.tiles[d.tiles['split'] == hs]
 units = split_units(tiles, hs)
 rng = np.random.default_rng(SEED); order = rng.permutation(len(units))
 tile_xy = {t: (x, y) for t, x, y in zip(d.tiles['tile_id'], d.tiles['x'], d.tiles['y'])}
@@ -23,7 +27,7 @@ gx = (trees.geometry.x + 180) / 360 * world
 gy = (1 - np.arcsinh(np.tan(np.radians(trees.geometry.y))) / math.pi) / 2 * world
 trees['tx'], trees['ty'] = (gx // TILE_PX).astype(int), (gy // TILE_PX).astype(int)
 trees['gx'], trees['gy'] = gx, gy
-own = trees[(trees['split'] == hs) & ~trees['in_group']]
+own = trees[(every | (trees['split'] == hs)) & ~trees['in_group']]
 by_tile = own.groupby(['tx', 'ty']).groups
 chosen, picked_units = [], []
 for u in order:
@@ -49,7 +53,7 @@ def rgb(x, y):
     if (x, y) not in img: return None
     if (x, y) not in cache: cache[(x, y)] = np.asarray(Image.open(io.BytesIO(img[(x, y)])).convert('RGB'))
     return cache[(x, y)]
-import os; os.makedirs(f'{OUT}/crops', exist_ok=True); os.makedirs(f'{OUT}/sheets', exist_ok=True)
+os.makedirs(f'{OUT}/crops', exist_ok=True); os.makedirs(f'{OUT}/sheets', exist_ok=True)
 allx, ally = trees['gx'].to_numpy(), trees['gy'].to_numpy()
 items = []
 for k, (row, w) in enumerate(zip(sel.itertuples(), wins)):
