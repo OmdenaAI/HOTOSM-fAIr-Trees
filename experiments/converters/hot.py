@@ -19,6 +19,10 @@ groups its hand-drawn crown box instead, in every converted split: ``box`` becom
 included), ``cant_tell`` and ``merged`` become ignore squares of the tagged side (4 m when unknown), and
 ``not_a_tree`` gets nothing, so its point counts as background. Groups, regions, chips and masks are
 unchanged.
+
+``utm`` is the metric CRS of the area (default Freetown's), in which the tagged crown squares are cut.
+``unmapped`` (EPSG:4326 boxes, see ``read_unmapped``) are crowns nobody mapped: each is an ignore square
+(``unmapped_crown``) in every region it touches, never a label.
 """
 
 import csv
@@ -81,6 +85,11 @@ def read_relabeled_boxes(path: Path) -> dict[int, RelabeledBox]:
     return boxes
 
 
+def read_unmapped(path: Path) -> gpd.GeoDataFrame:
+    """The unmapped-crown boxes of a GeoJSON FeatureCollection, in EPSG:4326."""
+    return gpd.read_file(path).to_crs("EPSG:4326")[["geometry"]]
+
+
 @dataclass(frozen=True)
 class _Region:
     id: str
@@ -117,6 +126,7 @@ def _crowns(
     data: HotData,
     relabel_m: Mapping[float, float] | None = None,
     relabeled_boxes: Mapping[int, RelabeledBox] | None = None,
+    utm: str = UTM,
 ) -> tuple[gpd.GeoDataFrame, np.ndarray, np.ndarray, np.ndarray]:
     """Squares (EPSG:4326) for the trees outside every group, the in-group flag of every tree, per square its
     relabelled square (the same square where ``relabel_m`` has no key for its tag), and the HOT split of
@@ -126,9 +136,9 @@ def _crowns(
     (a label). Without ``relabeled_boxes`` a label is a diameter in (0, 30] m, otherwise a 4 m ignore; with
     them, a ``box`` tree's shape is its drawn box (see the module docstring).
     """
-    trees = data.trees.to_crs(UTM)
+    trees = data.trees.to_crs(utm)
     in_group = np.zeros(len(trees), bool)
-    in_group[data.groups.to_crs(UTM).sindex.query(trees.geometry, predicate="within")[0]] = True
+    in_group[data.groups.to_crs(utm).sindex.query(trees.geometry, predicate="within")[0]] = True
     trees = trees[~in_group]
     diameter = known_diameter(trees["diameter_m"])
     side = diameter.fillna(UNKNOWN_SIDE_M).to_numpy()
@@ -283,6 +293,8 @@ def convert(
     splits: dict[str, str] = SPLITS,
     relabel_m: Mapping[float, float] | None = None,
     relabeled_boxes: Mapping[int, RelabeledBox] | None = None,
+    utm: str = UTM,
+    unmapped: gpd.GeoDataFrame | None = None,
 ) -> dict:
     """Write a region per block component and ``stats.json`` into an empty ``out_root``; return the stats.
 
@@ -290,7 +302,7 @@ def convert(
     written as it arrives, so the images are never all in memory. ``splits`` maps the HOT splits to
     convert to their region split (``TEST_SPLITS`` for the held-out test part); crowns and groups of any
     other split that reach into a region are masked there. ``relabel_m`` and ``relabeled_boxes``
-    (one at most): see the module docstring.
+    (one at most), ``utm`` and ``unmapped``: see the module docstring.
     """
     if relabel_m and relabeled_boxes is not None:
         raise ValueError("relabel_m and relabeled_boxes both change tree labels: pass one")
@@ -300,7 +312,7 @@ def convert(
         raise ValueError(f"{out_root}: output directory is not empty; old regions would mix with new ones")
 
     regions = _regions(data.tiles, block_tiles, splits)
-    crowns, in_group, relabelled_squares, dropped_split = _crowns(data, relabel_m, relabeled_boxes)
+    crowns, in_group, relabelled_squares, dropped_split = _crowns(data, relabel_m, relabeled_boxes, utm)
     groups = data.groups.to_crs("EPSG:4326")
     area_m2 = _write_chips(regions, images, out_root, splits)
     biomes = _biomes(regions, biome_fn)
@@ -314,9 +326,15 @@ def convert(
     group_shapes = groups.geometry.to_numpy()
     group_split = _group_splits(groups, data.tiles)
     labelled, unknown, other_split, group_labels, other_groups = set(), set(), set(), set(), set()
-    relabelled = set()
-    for region, crown_idx, group_idx in zip(
-        regions, _touching(crowns, regions), _touching(groups, regions), strict=True
+    relabelled, unmapped_written = set(), set()
+    unmapped_shapes = np.array([], dtype=object) if unmapped is None else unmapped.geometry.to_numpy()
+    unmapped_touching = (
+        _touching(unmapped, regions)
+        if unmapped is not None and len(unmapped)
+        else [np.array([], int)] * len(regions)
+    )
+    for region, crown_idx, group_idx, unmapped_idx in zip(
+        regions, _touching(crowns, regions), _touching(groups, regions), unmapped_touching, strict=True
     ):
         is_known = known[crown_idx]
         is_own = tree_split[crown_idx] == region.hot_split
@@ -340,6 +358,8 @@ def convert(
         ignore = [_feature(g, {"reason": "other_split_group"}) for g in group_shapes[other_group_idx]]
         ignore += [_feature(squares[i], {"reason": reasons[i]}) for i in unknown_idx]
         ignore += [_feature(g, {"reason": "other_split"}) for g in squares[other_idx]]
+        ignore += [_feature(g, {"reason": "unmapped_crown"}) for g in unmapped_shapes[unmapped_idx]]
+        unmapped_written.update(unmapped_idx)
         split = splits[region.hot_split]
         _write_region(out_root, region, labels, ignore, area_m2[region.id], biomes[region.id], split)
 
@@ -373,6 +393,8 @@ def convert(
         # share of the valid ground area, as the NEON converter reports it
         "val_share": split_m2.get("val", 0.0) / total_m2 if total_m2 else 0.0,
     }
+    if unmapped is not None:
+        stats["ignored_unmapped"] = len(unmapped_written)
     out_root.mkdir(parents=True, exist_ok=True)
     (out_root / "stats.json").write_text(json.dumps(stats, indent=2, sort_keys=True))
     logger.info("converted HOT into %d regions: %s", len(regions), stats)

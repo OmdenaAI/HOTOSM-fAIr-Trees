@@ -8,8 +8,9 @@ from PIL import Image
 gpd = pytest.importorskip("geopandas")
 
 from shapely.geometry import Point, box, shape  # noqa: E402
+from shapely.geometry import mapping as shapely_mapping  # noqa: E402
 
-from experiments.converters.hot import RelabeledBox, convert, read_relabeled_boxes  # noqa: E402
+from experiments.converters.hot import RelabeledBox, convert, read_relabeled_boxes, read_unmapped  # noqa: E402
 from experiments.label_study.hot import UTM, HotData  # noqa: E402
 from fair_trees.dataset import load_regions  # noqa: E402
 from fair_trees.georef import tile_bounds_4326, true_gsd  # noqa: E402
@@ -484,3 +485,88 @@ def test_read_relabeled_boxes(tmp_path):
         path.write_text("osm_id,status,west,south,east,north\n1,box,-13.2,8.4,-13.1,8.5\n" + bad)
         with pytest.raises(ValueError, match=match):
             read_relabeled_boxes(path)
+
+
+def nungwi_data():
+    """One train tile at Nungwi (UTM 37S) holding one tree of unknown diameter at its centre."""
+    x, y = int((39.3 + 180) / 360 * 2**20), int(2**19 * (1 - np.arcsinh(np.tan(np.radians(-5.7))) / np.pi))
+    bounds = tile_bounds_4326(x, y, 20)
+    centre = Point((bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2)
+    tiles = gpd.GeoDataFrame(
+        {"tile_id": [f"OAM-{x}-{y}-20"], "x": [x], "y": [y], "z": 20, "split": ["train"]},
+        geometry=[box(*bounds)],
+        crs="EPSG:4326",
+    )
+    trees = gpd.GeoDataFrame(
+        {"osm_id": [1], "split": ["train"], "diameter_m": [np.nan]}, geometry=[centre], crs="EPSG:4326"
+    )
+    groups = gpd.GeoDataFrame({"osm_id": []}, geometry=[], crs="EPSG:4326")
+    return HotData(trees=trees, groups=groups, tiles=tiles)
+
+
+def test_convert_uses_given_utm(tmp_path):
+    data = nungwi_data()
+    convert(data, Images(data), tmp_path / "a", utm="EPSG:32737")
+    (region,) = [p for p in (tmp_path / "a").iterdir() if p.is_dir()]
+    (feat,) = json.loads((region / "ignore.geojson").read_text())["features"]
+    side = gpd.GeoSeries([shape(feat["geometry"])], crs="EPSG:4326").to_crs("EPSG:32737").iloc[0].bounds
+    assert side[2] - side[0] == pytest.approx(4.0, abs=0.05)
+    assert side[3] - side[1] == pytest.approx(4.0, abs=0.05)
+
+
+def unmapped_gdf(*boxes):
+    return gpd.GeoDataFrame(geometry=[box(*b) for b in boxes], crs="EPSG:4326")
+
+
+def test_convert_writes_unmapped_as_ignore(tmp_path):
+    w, s, e, n = tile_bounds_4326(*tile_xy("A"), 20)
+    inside = (w + 0.2 * (e - w), s + 0.2 * (n - s), w + 0.3 * (e - w), s + 0.3 * (n - s))
+    far = (w - 1, s - 1, w - 0.9, s - 0.9)  # touches no region
+    out, stats, _ = run(tmp_path, unmapped=unmapped_gdf(inside, far))
+    assert stats["ignored_unmapped"] == 1
+    unmapped = [f for f in features(out, "A", "ignore") if f["properties"] == {"reason": "unmapped_crown"}]
+    assert len(unmapped) == 1 and shape(unmapped[0]["geometry"]).equals_exact(box(*inside), 1e-9)
+    assert not [f for f in features(out, "B", "ignore") if f["properties"]["reason"] == "unmapped_crown"]
+
+
+def test_unmapped_crown_touching_two_regions_is_in_both_and_counted_once(tmp_path):
+    edge = tile_bounds_4326(*tile_xy("B"), 20)[0]
+    straddle = (
+        edge - 1e-6,
+        tile_bounds_4326(*tile_xy("A"), 20)[1] + 1e-6,
+        edge + 1e-6,
+        tile_bounds_4326(*tile_xy("A"), 20)[3] - 1e-6,
+    )
+    out, stats, _ = run(tmp_path, unmapped=unmapped_gdf(straddle))
+    assert stats["ignored_unmapped"] == 1
+    for name in ("A", "B"):
+        assert any(f["properties"]["reason"] == "unmapped_crown" for f in features(out, name, "ignore"))
+
+
+def test_read_unmapped(tmp_path):
+    path = tmp_path / "unmapped.geojson"
+    path.write_text(
+        json.dumps(
+            {
+                "type": "FeatureCollection",
+                "features": [
+                    {"type": "Feature", "properties": {}, "geometry": shapely_mapping(box(1, 2, 3, 4))}
+                ],
+            }
+        )
+    )
+    gdf = read_unmapped(path)
+    assert len(gdf) == 1 and gdf.crs == "EPSG:4326" and gdf.geometry.iloc[0].bounds == (1, 2, 3, 4)
+
+
+def test_convert_defaults_unchanged(tmp_path):
+    out, stats, _ = run(tmp_path)
+    assert "ignored_unmapped" not in stats
+    assert not any(
+        f["properties"]["reason"] == "unmapped_crown" for n in REGION for f in features(out, n, "ignore")
+    )
+    out2 = tmp_path / "again"
+    data = hot_data()
+    convert(data, Images(data), out2, block_tiles=1, utm=UTM, unmapped=None)
+    for path in sorted(out.rglob("*.json*")):
+        assert path.read_bytes() == (out2 / path.relative_to(out)).read_bytes()
