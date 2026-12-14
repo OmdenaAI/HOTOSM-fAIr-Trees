@@ -17,7 +17,7 @@ from shapely.geometry import shape
 
 Fetch = Callable[..., bytes]
 
-TM_API = "https://tasks.hotosm.org/api/v2"
+TM_API = "https://tasking-manager-production-api.hotosm.org/api/v2"
 OAM_META = "https://api.openaerialmap.org/meta"
 OAM_TILES = "https://tiles.openaerialmap.org"
 OVERPASS = "https://overpass-api.de/api/interpreter"
