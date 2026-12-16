@@ -718,3 +718,13 @@ def test_compare_runs_without_common_epochs_compares_nothing(tmp_path):
     _fake_run(tmp_path, "b", [], counts)
     r = run.compare_runs("a", "b", drive_root=tmp_path)
     assert r["plan_equal"] is None and r["sample_ids_equal"] is None
+
+
+@pytest.mark.parametrize("area", ["nungwi", "kakuma"])
+@pytest.mark.parametrize("approach", ["median", "pertree"])
+def test_point_crown_configs_match_the_full_area_run(area, approach):
+    conf = run.load_config(CONFIGS / f"area_{area}_{approach}.yaml")
+    full = run.load_config(CONFIGS / f"area_{area}_100.yaml")
+    assert conf.pop("sources") == [f"{area}-{approach}"]
+    full.pop("sources")
+    assert conf == full
