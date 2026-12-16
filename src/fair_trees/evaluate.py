@@ -326,9 +326,9 @@ def region_units(
     ``zooms`` the region has (else its lowest).
 
     Ignore polygons and masked crowns (``masked_crown_boxes``) only mask predictions; labels are dropped
-    only where the footprint or chip validity masks them. In a region labelling tree_group, tree
-    predictions inside a group polygon are ignored, and so are group predictions inside a group the 40 %
-    rule drops at the unit's edge.
+    only where the footprint or chip validity masks them. In a region labelling tree_group, tree labels and
+    tree predictions inside a group polygon are both ignored, and so are group predictions inside a group
+    the 40 % rule drops at the unit's edge.
     """
     name = CLASSES[label - 1]
     units = []
@@ -347,13 +347,15 @@ def region_units(
             boxes = labels_to_boxes(labels, m.transform_3857, label)
             unmasked = m.valid & ~rasterize_mask(region, m.transform_3857, (h, w), ignore=False)
             clipped, kept = window_boxes(boxes, unmasked, 0, 0, w, h, MIN_BOX_FRACTION)
+            gt = clipped[kept]
             masks = [rasterize_mask(region, m.transform_3857, (h, w))] if has_mask else []
             if groups:
-                masks.append(
-                    rasterize_labels(region, m.transform_3857, (h, w), 2)
-                    if label == 1
-                    else burn_boxes(clipped[~kept], (h, w))
-                )
+                if label == 1:
+                    group_mask = rasterize_labels(region, m.transform_3857, (h, w), 2)
+                    gt = _drop_ignored(Detections(gt, np.zeros(len(gt), np.float32)), group_mask).boxes
+                else:
+                    group_mask = burn_boxes(clipped[~kept], (h, w))
+                masks.append(group_mask)
             masked_crowns = masked_crown_boxes(labels, m.transform_3857)
             if len(masked_crowns):
                 masks.append(burn_boxes(masked_crowns, (h, w)))
@@ -362,7 +364,7 @@ def region_units(
                 EvalUnit(
                     unit_id=region.id if len(mosaics) == 1 else f"{region.id}#{k}",
                     mosaic=m,
-                    gt_boxes=clipped[kept],
+                    gt_boxes=gt,
                     ignore_mask=mask,
                     meta={"source": region.source, "biome": region.biome, "zoom": str(z)},
                 )
