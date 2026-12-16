@@ -7,6 +7,11 @@ import shapely
 
 from experiments import point_crowns as pc
 from experiments.converters.hot import RelabeledBox, read_relabeled_boxes, read_unmapped
+from fair_trees.dataset import load_regions
+from fair_trees.decode import Detections
+from fair_trees.georef import mosaic_px_to_4326_rings
+from fair_trees.params import InferenceParams
+from fair_trees.preprocess import mosaic_chips
 
 
 def test_box_size_is_mean_of_width_and_height():
@@ -206,3 +211,73 @@ def test_write_crowns_round_trips_through_the_converter_readers(tmp_path):
     assert json.loads((tmp_path / "crowns_stats.json").read_text()) == stats
     with pytest.raises(FileExistsError):
         pc.write_crowns(tmp_path, results, stats)
+
+
+# --- detect_regions / run_point_crowns
+
+PARAMS = InferenceParams(window_m=60.0, confidence_threshold=0.1)
+STUB_BOX = (10.0, 20.0, 40.0, 50.0)
+
+
+def _stub_predictions(monkeypatch):
+    det = Detections(np.asarray([STUB_BOX], np.float32), np.asarray([0.7], np.float32))
+    monkeypatch.setattr(pc, "predict_mosaic", lambda run_fn, mosaic, params: det)
+
+
+def test_detect_regions_covers_train_and_val_only(monkeypatch, write_region, tmp_path):
+    root = tmp_path / "area"
+    write_region("t", tiles=((0, 0),), root=root, split="train")
+    write_region("v", tiles=((4, 0),), root=root, split="val")
+    write_region("x", tiles=((8, 0),), root=root, split="test")
+    _stub_predictions(monkeypatch)
+
+    got = pc.detect_regions(root, run_fn=None, params=PARAMS)
+
+    assert sorted(got["region"]) == ["t", "v"]
+    assert set(got["split"]) == {"train", "val"}
+    assert got["score"].tolist() == pytest.approx([0.7, 0.7])
+    assert got.crs.to_epsg() == 4326
+    for region_id, geom in zip(got["region"], got.geometry, strict=True):
+        region = next(r for r in load_regions(root) if r.id == region_id)
+        mosaic = mosaic_chips(region.chips[20], use_sidecar=False)[0]
+        ring = np.array(mosaic_px_to_4326_rings(np.array([STUB_BOX]), mosaic)[0])
+        want = (ring[:, 0].min(), ring[:, 1].min(), ring[:, 0].max(), ring[:, 1].max())
+        np.testing.assert_allclose(geom.bounds, want, rtol=0, atol=1e-12)
+
+
+def test_run_point_crowns_writes_all_files(monkeypatch, tmp_path):
+    pts, dets = _base()
+    trees = _points(pts)
+
+    class _Hot:
+        pass
+
+    hot = _Hot()
+    hot.trees = trees.assign(diameter_m=np.nan)
+    seen = {}
+
+    def fake_read_hot(labels, tiles):
+        seen["paths"] = (labels, tiles)
+        return hot
+
+    def fake_detect(root, run_fn, params, **kw):
+        seen["params"] = params
+        return _dets(dets).assign(region="r")
+
+    monkeypatch.setattr(pc, "read_hot", fake_read_hot)
+    monkeypatch.setattr(pc, "detect_regions", fake_detect)
+    out = tmp_path / "out"
+
+    stats = pc.run_point_crowns("nungwi", tmp_path / "data", tmp_path / "pkg", None, out)
+
+    assert seen["paths"] == (tmp_path / "pkg" / "labels.parquet", tmp_path / "pkg" / "tiles.parquet")
+    assert seen["params"] == InferenceParams(window_m=60.0, confidence_threshold=pc.IGNORE_SCORE)
+    assert sorted(p.name for p in out.iterdir()) == [
+        "crowns_median.csv",
+        "crowns_median_unmapped.geojson",
+        "crowns_pertree.csv",
+        "crowns_pertree_unmapped.geojson",
+        "crowns_stats.json",
+    ]
+    assert json.loads((out / "crowns_stats.json").read_text()) == stats
+    assert stats["matched"] == {"train": 30, "validation": 5}

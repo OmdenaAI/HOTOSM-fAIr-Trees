@@ -15,6 +15,7 @@ from train points only, falls back to ``FALLBACK_M`` below ``MIN_MATCHES`` match
 
 import csv
 import json
+import logging
 from pathlib import Path
 
 import geopandas as gpd
@@ -22,9 +23,17 @@ import numpy as np
 import pandas as pd
 import shapely
 
+from experiments.areas.package import AREAS
+from experiments.label_study.hot import read_hot
 from experiments.recall_check import _inside
 from experiments.teacher import _on_labels
-from fair_trees.dataset import DEFAULT_CROWN_M
+from fair_trees.dataset import DEFAULT_CROWN_M, load_regions
+from fair_trees.georef import mosaic_px_to_4326_rings
+from fair_trees.params import InferenceParams
+from fair_trees.preprocess import mosaic_chips
+from fair_trees.serve import RunFn, predict_mosaic
+
+logger = logging.getLogger(__name__)
 
 SIZE_SCORE = 0.2  # v0.2.0's tree threshold: only detections it would keep size a point
 IGNORE_SCORE = 0.1  # unmapped crowns: wrongly ignoring a spot costs little
@@ -191,3 +200,38 @@ def write_crowns(
         unmapped.to_file(out_dir / f"crowns_{approach}_unmapped.geojson", driver="GeoJSON")
     (out_dir / "crowns_stats.json").write_text(json.dumps(stats, indent=2) + "\n")
     return paths
+
+
+def detect_regions(
+    root: Path, run_fn: RunFn, params: InferenceParams, *, splits=("train", "val"), zoom: int = 20
+) -> gpd.GeoDataFrame:
+    """The tree detections of every region of ``splits`` under ``root``: ``score``, ``split``, ``region``
+    and EPSG:4326 box ``geometry``. A region without ``zoom`` is read at its lowest zoom."""
+    regions = [r for r in load_regions(root) if r.split in splits]
+    rows = {"score": [], "split": [], "region": [], "geometry": []}
+    for i, region in enumerate(regions, 1):
+        z = zoom if zoom in region.chips else min(region.chips)
+        n = 0
+        for mosaic in mosaic_chips(region.chips[z], use_sidecar=False):
+            det = predict_mosaic(run_fn, mosaic, params)
+            for ring, score in zip(mosaic_px_to_4326_rings(det.boxes, mosaic), det.scores, strict=True):
+                ring = np.asarray(ring)
+                rows["geometry"].append(shapely.box(*ring.min(axis=0), *ring.max(axis=0)))
+                rows["score"].append(float(score))
+                rows["split"].append(region.split)
+                rows["region"].append(region.id)
+                n += 1
+        logger.info(f"{region.id} ({i}/{len(regions)}): {n} boxes")
+    return gpd.GeoDataFrame(rows, geometry="geometry", crs=4326)
+
+
+def run_point_crowns(area: str, data_root: Path, package_dir: Path, run_fn: RunFn, out_dir: Path) -> dict:
+    """Detect over the area's staged train and val regions, size its OSM points, write the crowns files to
+    ``out_dir``; returns the stats."""
+    package_dir = Path(package_dir)
+    trees = read_hot(package_dir / "labels.parquet", package_dir / "tiles.parquet").trees
+    params = InferenceParams(window_m=60.0, confidence_threshold=IGNORE_SCORE)
+    detections = detect_regions(Path(data_root), run_fn, params)
+    results, stats = build_crowns(trees[["osm_id", "split", "geometry"]], detections, AREAS[area].utm)
+    write_crowns(Path(out_dir), results, stats)
+    return stats
