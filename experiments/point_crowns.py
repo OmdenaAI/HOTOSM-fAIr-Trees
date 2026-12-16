@@ -132,8 +132,10 @@ def build_crowns(
     scores = detections["score"].to_numpy(np.float64)
 
     sizing = np.flatnonzero(scores >= SIZE_SCORE)
+    # a box over two or more points of any split sizes none: test and drop points only veto, never size
+    multi = _inside(xy, det_utm[sizing]).sum(axis=0) >= 2 if len(xy) and len(sizing) else np.zeros(0, bool)
+    sizing = sizing[~multi] if len(multi) else sizing
     matchable = np.flatnonzero(np.isin(split, MATCH_SPLITS))
-    covers = _inside(xy[matchable], det_utm[sizing]) if len(matchable) and len(sizing) else np.zeros((0, 0))
     local = match_crowns(xy[matchable], det_utm[sizing], scores[sizing])
     matched = np.full(len(points), -1, dtype=int)
     matched[matchable[local >= 0]] = sizing[local[local >= 0]]
@@ -144,10 +146,10 @@ def build_crowns(
 
     stats = {
         "detections": len(detections),
-        "sizing_detections": len(sizing),
+        "sizing_detections": int((scores >= SIZE_SCORE).sum()),
         "points": {s: int((split == s).sum()) for s in pd.unique(split)},
         "matched": {s: int(((split == s) & (matched >= 0)).sum()) for s in MATCH_SPLITS},
-        "skipped_multi_point_boxes": int((covers.sum(axis=0) >= 2).sum()) if covers.size else 0,
+        "skipped_multi_point_boxes": int(multi.sum()),
         "median_raw_m": median_raw,
         "median_m": median_m,
         "fallback": fallback,

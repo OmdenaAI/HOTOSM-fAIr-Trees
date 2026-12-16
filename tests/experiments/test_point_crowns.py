@@ -189,6 +189,15 @@ def test_build_crowns_skips_multi_point_boxes_and_counts_detections():
     assert stats["points"] == {"train": 31, "validation": 6}
 
 
+def test_build_crowns_box_over_a_train_and_a_test_point_sizes_neither():
+    pts, dets = _base()
+    pts += [(80, "train", X0 + 7000, Y0), (81, "test", X0 + 7002, Y0)]
+    dets.append(("train", X0 + 7001, Y0, 8.0, 0.9))
+    _, stats = pc.build_crowns(_points(pts), _dets(dets), UTM)
+    assert stats["matched"]["train"] == 30
+    assert stats["skipped_multi_point_boxes"] == 1
+
+
 def test_write_crowns_round_trips_through_the_converter_readers(tmp_path):
     pts, dets = _base()
     pts.append((999, "drop", X0 - 500, Y0))
