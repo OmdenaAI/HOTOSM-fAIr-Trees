@@ -2,6 +2,7 @@ import csv
 import dataclasses
 import json
 import logging
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("scipy")
 
 import fair_trees.train as T  # noqa: E402
-from fair_trees.dataset import load_regions  # noqa: E402
+from fair_trees.dataset import load_regions, plan_epoch  # noqa: E402
 from fair_trees.params import AugmentParams, InferenceParams, TrainParams  # noqa: E402
 
 X0 = Y0 = 2**19
@@ -54,17 +55,21 @@ def regions(write_region):
 
 
 class Script:
-    """A cheap loss and scripted val metrics per epoch; optionally 'kills' the runtime at a forward call."""
+    """A cheap loss and scripted val metrics per epoch; optionally 'kills' the runtime at a training forward
+    call (the no-grad forward calls of the val loss are not counted)."""
 
     def __init__(self, f1s, kill_at=None):
         self.f1s, self.kill_at, self.calls = list(f1s), kill_at, 0
 
     def forward_loss(self, model, images, image_sizes, targets):
+        w = model.head.classification_head.cls_logits.weight
+        losses = {"classification": (w * 0).sum() + 1.0, "bbox_regression": (w * 0).sum()}
+        if not torch.is_grad_enabled():  # the val loss pass
+            return losses
         self.calls += 1
         if self.kill_at is not None and self.calls == self.kill_at:
             raise KeyboardInterrupt("runtime killed")
-        w = model.head.classification_head.cls_logits.weight
-        return {"classification": (w * 0).sum() + 1.0, "bbox_regression": (w * 0).sum()}
+        return losses
 
     def validate(self, model, device, units, params, epoch):
         f1 = self.f1s[min(epoch, len(self.f1s) - 1)]
@@ -659,3 +664,78 @@ def test_best_epoch_thresholds_are_saved(monkeypatch, regions, weights, tmp_path
     assert json.loads((tmp_path / "run" / "thresholds.json").read_text()) == {"tree": pytest.approx(0.15)}
     windows = {"window_m": 40.0, "group_window_m": 120.0}  # the val windows the thresholds were picked at
     assert json.loads((tmp_path / "run" / "windows.json").read_text()) == windows
+
+
+def _val_loss_args(val_regions, cfg=CFG, num_classes=1):
+    """The val plan `train` builds, for calling `_val_loss` directly."""
+    val_cfg = dataclasses.replace(
+        cfg,
+        samples_per_epoch=None,
+        region_repeat_cap=None,
+        empty_crop_cap=None,
+        zoom_weights={z: 1.0 for r in val_regions for z in r.chips},
+        augment=AugmentParams(crop_m=cfg.augment.crop_m, downscale=False),
+    )
+    specs = plan_epoch(val_regions, val_cfg, cfg.seed, 0)
+    return torch.device("cpu"), specs, val_regions, val_cfg, num_classes, None
+
+
+def test_history_has_val_loss(monkeypatch, regions, weights, tmp_path):
+    seen = []
+    cfg = dataclasses.replace(CFG, epochs=2)
+    res = _run(
+        monkeypatch,
+        Script([0.1, 0.2]),
+        regions,
+        weights,
+        tmp_path / "run",
+        cfg=cfg,
+        on_epoch_end=lambda m, e: seen.append(m),
+    )
+    for row in res.history:
+        assert math.isfinite(row["val/loss_cls"]) and row["val/loss_cls"] >= 0
+        assert math.isfinite(row["val/loss_reg"]) and row["val/loss_reg"] >= 0
+    assert all({"val/loss_cls", "val/loss_reg"} <= set(m) for m in seen)
+    with (tmp_path / "run" / "metrics.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert all(r["val/loss_cls"] != "" and r["val/loss_reg"] != "" for r in rows)
+
+
+def test_val_loss_is_deterministic(regions, weights):
+    model = T.build_model(weights, trainable_layers=0)
+    args = _val_loss_args(regions[1])
+    first = T._val_loss(model, *args)
+    assert set(first) == {"loss_cls", "loss_reg"}
+    assert T._val_loss(model, *args) == first
+
+
+def test_no_val_loss_without_val_labels(monkeypatch, write_region, regions, weights, tmp_path):
+    d = write_region("g", tiles=((4, 0),), groups_px=[(30, 30, 60, 70)], split="val", classes=("tree_group",))
+    group_only = [r for r in load_regions(d.parent) if r.id == "g"]
+    res = _run(monkeypatch, Script([0.1]), (regions[0], group_only), weights, tmp_path / "run")
+    assert all("val/loss_cls" not in row and "val/loss_reg" not in row for row in res.history)
+
+
+def test_val_loss_leaves_weights_and_mode(regions, weights):
+    model = T.build_model(weights, trainable_layers=0).train()
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+    T._val_loss(model, *_val_loss_args(regions[1]))
+    after = model.state_dict()
+    assert model.training and all(torch.equal(before[k], after[k]) for k in before)
+
+
+def test_metrics_csv_mixed_rows(tmp_path):
+    path = tmp_path / "metrics.csv"
+    T._write_metrics_csv(
+        path,
+        [
+            {"epoch": 0, "improved": True, "train/loss_cls": 1.0},
+            {"epoch": 1, "improved": False, "train/loss_cls": 0.5, "val/loss_cls": 0.7, "val/loss_reg": 0.2},
+        ],
+    )
+    with path.open() as f:
+        rows = list(csv.DictReader(f))
+    assert [r["val/loss_cls"] for r in rows] == ["", "0.7"] and [r["val/loss_reg"] for r in rows] == [
+        "",
+        "0.2",
+    ]
