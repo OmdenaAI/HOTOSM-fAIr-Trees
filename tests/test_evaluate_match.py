@@ -6,6 +6,7 @@ pytest.importorskip("scipy")
 from fair_trees.evaluate import (  # noqa: E402
     Counts,
     aoi_f1,
+    assign_pairs,
     average_precision,
     count_matches,
     iou_matrix,
@@ -66,3 +67,38 @@ def test_point_in_box_recall():
     boxes = np.array([[0, 0, 10, 10]], np.float32)
     assert point_in_box_recall(np.array([[5, 5], [50, 50], [10, 10]]), boxes) == pytest.approx(2 / 3)
     assert point_in_box_recall(np.zeros((0, 2)), boxes) == 0.0
+
+
+def test_valid_match_matrix_beats_raw_iou():
+    assert assign_pairs(np.array([[0.99, 0.5], [0.45, 0.0]]), 0.4) == [(0, 1), (1, 0)]
+
+
+def test_tie_break_by_iou():
+    assert assign_pairs(np.array([[0.9, 0.5], [0.5, 0.9]]), 0.4) == [(0, 0), (1, 1)]
+
+
+def test_never_pairs_below_threshold():
+    assert assign_pairs(np.array([[0.3]]), 0.4) == []
+    assert assign_pairs(np.zeros((0, 3)), 0.4) == []
+    assert assign_pairs(np.zeros((3, 0)), 0.4) == []
+
+
+def _old_rule_tp(pred, gt, threshold=0.4):
+    from scipy.optimize import linear_sum_assignment
+
+    iou = iou_matrix(pred, gt)
+    rows, cols = linear_sum_assignment(iou, maximize=True)
+    return sum(1 for r, c in zip(rows, cols, strict=True) if iou[r, c] > threshold)
+
+
+def test_count_matches_never_lower():
+    rng = np.random.default_rng(0)
+
+    def boxes(n):
+        xy = rng.uniform(0, 40, (n, 2))
+        wh = rng.uniform(5, 20, (n, 2))
+        return np.concatenate([xy, xy + wh], axis=1)
+
+    for _ in range(200):
+        pred, gt = boxes(rng.integers(1, 12)), boxes(rng.integers(1, 12))
+        assert count_matches(pred, gt).tp >= _old_rule_tp(pred, gt)

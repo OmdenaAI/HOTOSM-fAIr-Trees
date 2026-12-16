@@ -1,6 +1,6 @@
 """Detection metrics (IoU, Hungarian matching, counts, P/R/F1, AP, AOI-F1, point recall) and unit evaluation.
 
-numpy only at import time; scipy is imported lazily inside ``match_hungarian``.
+numpy only at import time; scipy is imported lazily inside ``assign_pairs``.
 """
 
 from __future__ import annotations
@@ -42,16 +42,24 @@ def iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.divide(inter, union, out=np.zeros_like(inter), where=union > 0)
 
 
-def match_hungarian(pred: np.ndarray, gt: np.ndarray, iou_threshold: float = 0.4) -> list[tuple[int, int]]:
-    """Optimal one-to-one (pred, gt) pairs maximising IoU, kept iff IoU > threshold."""
-    if len(pred) == 0 or len(gt) == 0:
+def assign_pairs(iou: np.ndarray, iou_threshold: float) -> list[tuple[int, int]]:
+    """One-to-one (row, col) pairs with IoU > threshold: as many as possible, then the largest IoU sum."""
+    iou = np.asarray(iou, dtype=np.float64)
+    if iou.size == 0:
         return []
     from scipy.optimize import linear_sum_assignment
 
-    iou = iou_matrix(pred, gt)
-    rows, cols = linear_sum_assignment(iou, maximize=True)
-    pairs = [(int(r), int(c)) for r, c in zip(rows, cols, strict=True) if iou[r, c] > iou_threshold]
-    return sorted(pairs)
+    valid = iou > iou_threshold
+    big = min(iou.shape) + 1  # exceeds any IoU sum, so one more valid pair always outweighs IoU
+    rows, cols = linear_sum_assignment(valid * (big + iou), maximize=True)
+    return sorted((int(r), int(c)) for r, c in zip(rows, cols, strict=True) if valid[r, c])
+
+
+def match_hungarian(pred: np.ndarray, gt: np.ndarray, iou_threshold: float = 0.4) -> list[tuple[int, int]]:
+    """One-to-one (pred, gt) pairs with IoU > threshold: the most pairs, then the highest total IoU."""
+    if len(pred) == 0 or len(gt) == 0:
+        return []
+    return assign_pairs(iou_matrix(pred, gt), iou_threshold)
 
 
 @dataclass(frozen=True)
