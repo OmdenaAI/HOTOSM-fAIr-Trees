@@ -751,7 +751,8 @@ def train(
             "is the last epoch"
         )
     if val_units:
-        # the same crops every epoch: one seeded random crop per val chip, at the zooms val has
+        # the same crops every epoch: as many seeded random crops as val has chips, drawn by area with
+        # replacement (a chip can get several crops or none), at the zooms val has
         val_cfg = dataclasses.replace(
             cfg,
             samples_per_epoch=None,
