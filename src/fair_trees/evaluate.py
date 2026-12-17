@@ -336,7 +336,8 @@ def region_units(
     Ignore polygons and masked crowns (``masked_crown_boxes``) only mask predictions; labels are dropped
     only where the footprint or chip validity masks them. In a region labelling tree_group, tree labels and
     tree predictions inside a group polygon are both ignored, and so are group predictions inside a group
-    the 40 % rule drops at the unit's edge.
+    the 40 % rule drops at the unit's edge. The label drop does not depend on ``ignore`` in
+    ``evaluate_units``, so with ``ignore=False`` tree predictions inside groups score as false positives.
     """
     name = CLASSES[label - 1]
     units = []
