@@ -5,8 +5,10 @@ import pytest
 
 pytest.importorskip("scipy")
 
+from fair_trees import evaluate  # noqa: E402
 from fair_trees.dataset import load_fair_dataset, load_regions  # noqa: E402
-from fair_trees.evaluate import evaluate_regions, region_units  # noqa: E402
+from fair_trees.decode import Detections  # noqa: E402
+from fair_trees.evaluate import evaluate_regions, evaluate_units, region_units  # noqa: E402
 from fair_trees.params import CLASSES, InferenceParams  # noqa: E402
 from fair_trees.serve import ort_run_fn  # noqa: E402
 
@@ -91,3 +93,31 @@ def test_masked_tree_points_drop_predictions(write_oam_chip, tmp_path, geo, fake
     run = ort_run_fn(fake_session({CENTRE_ANCHOR_800: 5.0}))  # one detection, on the tree without a size
     [unit] = evaluate_regions(run, regions, PARAMS).units
     assert (unit["tp"], unit["fp"], unit["fn"]) == (0, 0, 2)
+
+
+def _tree_and_grouped_tree(write_region, classes):
+    inside, outside = (120, 120, 136, 136), (10, 10, 20, 20)
+    return write_region("r", boxes_px=[inside, outside], groups_px=[(110, 110, 150, 150)], classes=classes)
+
+
+def test_tree_labels_inside_groups_are_not_scored(write_region):
+    d = _tree_and_grouped_tree(write_region, CLASSES)
+    [u] = region_units(load_regions(d.parent))
+    np.testing.assert_allclose(u.gt_boxes, [[10, 10, 20, 20]], atol=1e-3)
+    assert u.ignore_mask[128, 128] and not u.ignore_mask[15, 15]
+
+
+def test_tree_only_region_keeps_all_tree_labels(write_region):
+    d = _tree_and_grouped_tree(write_region, ("tree",))
+    [u] = region_units(load_regions(d.parent))
+    assert len(u.gt_boxes) == 2
+
+
+def test_end_to_end_no_fn_for_masked_tree(write_region, monkeypatch):
+    d = _tree_and_grouped_tree(write_region, CLASSES)
+    [u] = region_units(load_regions(d.parent))
+    boxes = np.array([[120, 120, 136, 136], [10, 10, 20, 20]], dtype=np.float32)
+    perfect = Detections(boxes, np.full(2, 0.9, np.float32))
+    monkeypatch.setattr(evaluate, "predict_mosaic_classes", lambda *_: [perfect])
+    [row] = evaluate_units(None, [u], PARAMS).units  # the detection inside the group is ignored too
+    assert (row["tp"], row["fp"], row["fn"]) == (1, 0, 0)

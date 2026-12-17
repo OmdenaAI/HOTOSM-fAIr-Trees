@@ -226,12 +226,28 @@ column says CC-BY on every `restor/tcd` row.
 
 | Item | URL | Revision | Licence |
 | --- | --- | --- | --- |
-| `hot-groups-crop80` (final Trees model: 2 classes, tree and tree_group) | https://huggingface.co/OmarHelmy/retinanet-tree-groups | tag `v0.1.0` = commit `efd0badad62846bb063c558003f33e780da602be` (2026-11-10) | CC-BY-NC-4.0 |
+| `hot-groups-crop80` (final Trees model: 2 classes, tree and tree_group) | https://huggingface.co/OmarHelmy/retinanet-tree-groups | tag `v0.2.0` = commit `96b3dbb94138a4d4ceac246b0aa876522d7d78e3`; earlier tag `v0.1.0` = commit `2f06b8ec90e1591850055f817cf9304131f66c67` per the Hugging Face refs API; the v0.1.0 release commit of 2026-11-10 is `efd0badad62846bb063c558003f33e780da602be`, so the tag was moved after release | CC-BY-NC-4.0 |
 
 - The non-commercial term comes from the joint base: 212 of its 3,338 OAM-TCD train tiles are `restor/tcd-nc`
   (CC-BY-NC-4.0). HOT labels are (c) OpenStreetMap contributors, ODbL-1.0.
-- Frozen with the weights: thresholds tree 0.2 / tree_group 0.15 (picked on HOT val in training), windows 60 m / 120 m,
-  group merge rule `drop_edge`.
+- Frozen with the `v0.2.0` weights: thresholds tree 0.2 / tree_group 0.175, windows 60 m / 120 m (read from the
+  tag's `thresholds.json` and `windows.json`; the tag does not store a group merge rule). Trained on the
+  `hot-relabeled` source.
+- `v0.1.0` froze thresholds tree 0.2 / tree_group 0.15 (picked on HOT val in training), windows 60 m / 120 m, group
+  merge rule `drop_edge`, and was trained on the `hot` source.
+- `best.pt` and `model.onnx` differ between the tags; `windows.json` is identical.
+
+`v0.2.0` (read from the Hugging Face tree API for the LFS files, and by hashing the downloaded small files):
+
+| File | sha256 |
+| --- | --- |
+| `best.pt` | `6a3c34605130fe0b6a85283619c4da6ee29f7cc2b4e133ab3b810ce92874bde0` |
+| `model.onnx` | `174f268b4122740dedf9ca505c3d752a11fa1e73358c91ace53f1601655c7ab6` |
+| `thresholds.json` | `6aa897ac2f86c7512941e8b50e04eead141e52fc418c28205f104ea53879add7` |
+| `windows.json` | `e4adbef89e619b3b2a43a46a172edca19eceedd9a952b92a8d4fbc10686f2a7c` |
+| `config.json` | `822f419c92c0274938ae217abbbebdd0cfc3325cf44b373052c15f342963bff6` |
+
+`v0.1.0` (unchanged):
 
 | File | sha256 |
 | --- | --- |
