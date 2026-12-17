@@ -157,7 +157,7 @@ def test_small_group_window_counts_against_the_budget(write_oam_chip, fake_sessi
     write_oam_chip()
     s = fake_session(num_classes=2)
     with pytest.raises(ValueError, match="windows"):
-        predict_session(s, tmp_path, {"group_window_m": 5, "window_overlap": 0.9})
+        predict_session(s, tmp_path, {"group_window_m": 5, "window_overlap": 0.5})
     assert s.calls == []
 
 
@@ -231,7 +231,7 @@ def test_request_exceeding_window_budget_is_rejected(write_oam_chip, fake_sessio
     write_oam_chip()
     s = fake_session()
     with pytest.raises(ValueError, match=r"windows.*\d+.*\d+"):
-        predict_session(s, tmp_path, {"window_m": 5, "window_overlap": 0.9})
+        predict_session(s, tmp_path, {"window_m": 5, "window_overlap": 0.5})
     assert s.calls == []
     predict_session(s, tmp_path, {})
     assert len(s.calls) == 1
@@ -241,7 +241,7 @@ def test_window_budget_is_checked_without_building_windows(
     write_oam_chip, fake_session, tmp_path, monkeypatch
 ):
     [m] = mosaic_chips([write_oam_chip()])
-    p, default = InferenceParams(window_m=5, window_overlap=0.9), InferenceParams()
+    p, default = InferenceParams(window_m=5, window_overlap=0.5), InferenceParams()
     hw, gsd = m.rgb.shape[:2], m.gsd_m
 
     def count(q):
@@ -255,7 +255,7 @@ def test_window_budget_is_checked_without_building_windows(
     monkeypatch.setattr("fair_trees.serve.window_grid", no_grid)
     s = fake_session()
     with pytest.raises(ValueError, match=rf"need {requested} windows.*the {baseline} of the default"):
-        predict_session(s, tmp_path, {"window_m": 5, "window_overlap": 0.9})
+        predict_session(s, tmp_path, {"window_m": 5, "window_overlap": 0.5})
     assert s.calls == []
 
 

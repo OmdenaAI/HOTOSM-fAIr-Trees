@@ -51,6 +51,7 @@ from fair_trees.evaluate import (
 from fair_trees.params import (
     CLASSES,
     WINDOW_FIELDS,
+    AugmentParams,
     InferenceParams,
     TrainParams,
     parse_class_thresholds,
@@ -560,6 +561,35 @@ def _validate(
     return metrics | {"seconds": time.monotonic() - t0}
 
 
+def _val_loss(
+    model: RetinaNet,
+    device: torch.device,
+    specs: Sequence[SampleSpec],
+    regions: Sequence[Region],
+    cfg: TrainParams,
+    num_classes: int,
+    dtype: torch.dtype | None,
+    *,
+    num_workers: int = 0,
+) -> dict[str, float]:
+    """Mean per-batch classification and box losses of `model` on the fixed val crops, defined as in training
+    (masks included) and computed without gradients; the model's weights and mode are left as they were."""
+    sums = {"classification": 0.0, "bbox_regression": 0.0}
+    batches = 0
+    loader = make_loader(specs, regions, cfg, num_workers=num_workers, num_classes=num_classes)
+    with torch.no_grad():
+        for batch in loader:
+            images = batch.images.to(device)
+            targets = [{k: v.to(device) for k, v in t.items()} for t in batch.targets]
+            with torch.autocast(device.type, dtype=dtype, enabled=dtype is not None):
+                losses = forward_loss(model, images, batch.image_sizes, targets)
+            for key in sums:
+                sums[key] += losses[key].float().item()
+            batches += 1
+    batches = max(batches, 1)
+    return {"loss_cls": sums["classification"] / batches, "loss_reg": sums["bbox_regression"] / batches}
+
+
 def _load_scaler_state(scaler: torch.amp.GradScaler, state: Mapping) -> None:
     """Load a GradScaler state only when both sides use it.
 
@@ -720,6 +750,18 @@ def train(
             "no val region labels a class of the model: every epoch counts as an improvement and best.pt "
             "is the last epoch"
         )
+    if val_units:
+        # the same crops every epoch: as many seeded random crops as val has chips, drawn by area with
+        # replacement (a chip can get several crops or none), at the zooms val has
+        val_cfg = dataclasses.replace(
+            cfg,
+            samples_per_epoch=None,
+            region_repeat_cap=None,
+            empty_crop_cap=None,
+            zoom_weights={z: 1.0 for r in val_regions for z in r.chips},
+            augment=AugmentParams(crop_m=cfg.augment.crop_m, downscale=False),
+        )
+        val_specs = plan_epoch(val_regions, val_cfg, cfg.seed, 0)
 
     def save_state(name: str) -> Path:
         state = {
@@ -792,6 +834,11 @@ def train(
             "train/samples_per_s": trained / train_s if train_s > 0 else 0.0,
         }
         if val_units:
+            t_val = time.monotonic()
+            vl = _val_loss(
+                model, device, val_specs, val_regions, val_cfg, num_classes, dtype, num_workers=num_workers
+            )
+            metrics |= {f"val/{k}": v for k, v in vl.items()} | {"val/loss_seconds": time.monotonic() - t_val}
             v = _validate(model, device, val_units, val_params, epoch)
             metrics |= {f"val/{k}": float(value) for k, value in v.items()}
             if v["seconds"] > 0.15 * (train_s + v["seconds"]):

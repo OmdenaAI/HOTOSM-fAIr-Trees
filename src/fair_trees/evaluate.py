@@ -1,6 +1,6 @@
 """Detection metrics (IoU, Hungarian matching, counts, P/R/F1, AP, AOI-F1, point recall) and unit evaluation.
 
-numpy only at import time; scipy is imported lazily inside ``match_hungarian``.
+numpy only at import time; scipy is imported lazily inside ``assign_pairs``.
 """
 
 from __future__ import annotations
@@ -42,16 +42,24 @@ def iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.divide(inter, union, out=np.zeros_like(inter), where=union > 0)
 
 
-def match_hungarian(pred: np.ndarray, gt: np.ndarray, iou_threshold: float = 0.4) -> list[tuple[int, int]]:
-    """Optimal one-to-one (pred, gt) pairs maximising IoU, kept iff IoU > threshold."""
-    if len(pred) == 0 or len(gt) == 0:
+def assign_pairs(iou: np.ndarray, iou_threshold: float) -> list[tuple[int, int]]:
+    """One-to-one (row, col) pairs with IoU > threshold: as many as possible, then the largest IoU sum."""
+    iou = np.asarray(iou, dtype=np.float64)
+    if iou.size == 0:
         return []
     from scipy.optimize import linear_sum_assignment
 
-    iou = iou_matrix(pred, gt)
-    rows, cols = linear_sum_assignment(iou, maximize=True)
-    pairs = [(int(r), int(c)) for r, c in zip(rows, cols, strict=True) if iou[r, c] > iou_threshold]
-    return sorted(pairs)
+    valid = iou > iou_threshold
+    big = min(iou.shape) + 1  # exceeds any IoU sum, so one more valid pair always outweighs IoU
+    rows, cols = linear_sum_assignment(valid * (big + iou), maximize=True)
+    return sorted((int(r), int(c)) for r, c in zip(rows, cols, strict=True) if valid[r, c])
+
+
+def match_hungarian(pred: np.ndarray, gt: np.ndarray, iou_threshold: float = 0.4) -> list[tuple[int, int]]:
+    """One-to-one (pred, gt) pairs with IoU > threshold: the most pairs, then the highest total IoU."""
+    if len(pred) == 0 or len(gt) == 0:
+        return []
+    return assign_pairs(iou_matrix(pred, gt), iou_threshold)
 
 
 @dataclass(frozen=True)
@@ -326,9 +334,10 @@ def region_units(
     ``zooms`` the region has (else its lowest).
 
     Ignore polygons and masked crowns (``masked_crown_boxes``) only mask predictions; labels are dropped
-    only where the footprint or chip validity masks them. In a region labelling tree_group, tree
-    predictions inside a group polygon are ignored, and so are group predictions inside a group the 40 %
-    rule drops at the unit's edge.
+    only where the footprint or chip validity masks them. In a region labelling tree_group, tree labels and
+    tree predictions inside a group polygon are both ignored, and so are group predictions inside a group
+    the 40 % rule drops at the unit's edge. The label drop does not depend on ``ignore`` in
+    ``evaluate_units``, so with ``ignore=False`` tree predictions inside groups score as false positives.
     """
     name = CLASSES[label - 1]
     units = []
@@ -347,13 +356,15 @@ def region_units(
             boxes = labels_to_boxes(labels, m.transform_3857, label)
             unmasked = m.valid & ~rasterize_mask(region, m.transform_3857, (h, w), ignore=False)
             clipped, kept = window_boxes(boxes, unmasked, 0, 0, w, h, MIN_BOX_FRACTION)
+            gt = clipped[kept]
             masks = [rasterize_mask(region, m.transform_3857, (h, w))] if has_mask else []
             if groups:
-                masks.append(
-                    rasterize_labels(region, m.transform_3857, (h, w), 2)
-                    if label == 1
-                    else burn_boxes(clipped[~kept], (h, w))
-                )
+                if label == 1:
+                    group_mask = rasterize_labels(region, m.transform_3857, (h, w), 2)
+                    gt = _drop_ignored(Detections(gt, np.zeros(len(gt), np.float32)), group_mask).boxes
+                else:
+                    group_mask = burn_boxes(clipped[~kept], (h, w))
+                masks.append(group_mask)
             masked_crowns = masked_crown_boxes(labels, m.transform_3857)
             if len(masked_crowns):
                 masks.append(burn_boxes(masked_crowns, (h, w)))
@@ -362,7 +373,7 @@ def region_units(
                 EvalUnit(
                     unit_id=region.id if len(mosaics) == 1 else f"{region.id}#{k}",
                     mosaic=m,
-                    gt_boxes=clipped[kept],
+                    gt_boxes=gt,
                     ignore_mask=mask,
                     meta={"source": region.source, "biome": region.biome, "zoom": str(z)},
                 )

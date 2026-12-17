@@ -27,8 +27,8 @@ uv sync --extra train --extra test   # everything, CPU torch wheels
 ## Weights
 
 The trained two-class model is on Hugging Face:
-[`OmarHelmy/retinanet-tree-groups`](https://huggingface.co/OmarHelmy/retinanet-tree-groups), tag `v0.1.0`, with
-`best.pt`, `model.onnx`, `thresholds.json` and `windows.json`. `experiments/DATA_SOURCES.md` lists their sha256 values.
+[`OmarHelmy/retinanet-tree-groups`](https://huggingface.co/OmarHelmy/retinanet-tree-groups), tag `v0.2.0`, with
+`best.pt`, `model.onnx`, `thresholds.json`, `windows.json` and `config.json`. `experiments/DATA_SOURCES.md` lists their sha256 values.
 
 ## Licence
 

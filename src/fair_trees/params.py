@@ -18,6 +18,7 @@ IMAGE_MEAN = (0.485, 0.456, 0.406)
 IMAGE_STD = (0.229, 0.224, 0.225)
 
 MAX_WINDOW_M = 200.0
+MAX_WINDOW_OVERLAP = 0.5
 MAX_MOSAIC_PIXELS = 2**28  # 16384 x 16384 px, ~1 GiB of RGB + valid mask across one call's mosaics
 
 CLASSES = ("tree", "tree_group")  # head order; GeoJSON label and output class number = index + 1
@@ -99,7 +100,7 @@ class TrainParams:
     augment: AugmentParams = AugmentParams()
 
 
-_SCHEDULES = ("cosine", "constant")
+_SCHEDULES = ("cosine", "constant", "none")  # "none" is the constant schedule under its other name
 
 
 def _pick(mapping: Mapping, canonical: str, aliases: Sequence[str], default: Any) -> Any:
@@ -207,7 +208,7 @@ def parse_inference_params(params: Mapping | None) -> InferenceParams:
     _require("group_merge", p.group_merge in GROUP_MERGE_RULES, f"one of {GROUP_MERGE_RULES}", p.group_merge)
     _in_range("window_m", p.window_m, 5, MAX_WINDOW_M)
     _in_range("group_window_m", p.group_window_m, 5, MAX_WINDOW_M)
-    _in_range("window_overlap", p.window_overlap, 0, 0.9)
+    _in_range("window_overlap", p.window_overlap, 0, MAX_WINDOW_OVERLAP)
     for name in ("confidence_threshold", "nms_threshold", "iou_threshold"):
         _in_range(name, getattr(p, name), 0, 1)
     _in_range("edge_band", p.edge_band, 0, 0.5, hi_open=True)
@@ -348,6 +349,7 @@ def parse_train_params(hp: Mapping | None) -> TrainParams:
     }
     schedule = _pick(hp, "schedule", (), d.schedule)
     _require("schedule", schedule in _SCHEDULES, f"one of {_SCHEDULES}", schedule)
+    schedule = "constant" if schedule == "none" else schedule
     p = TrainParams(
         **numbers,
         trainable_layers=_parse_trainable_layers(hp, d.trainable_layers),

@@ -138,6 +138,25 @@ def test_l2sp_forces_zero_weight_decay():
     assert parse_train_params({"weight_decay": 5e-4}).weight_decay == 5e-4
 
 
+def test_schedule_none_is_constant():
+    assert parse_train_params({"schedule": "none"}).schedule == "constant"
+    assert parse_train_params({"schedule": "constant"}).schedule == "constant"
+    assert parse_train_params({"schedule": "cosine"}).schedule == "cosine"
+
+
+def test_schedule_unknown_raises():
+    with pytest.raises(ValueError) as e:
+        parse_train_params({"schedule": "step"})
+    assert all(name in str(e.value) for name in ("cosine", "constant", "none"))
+
+
+def test_window_overlap_above_half_raises():
+    with pytest.raises(ValueError, match="window_overlap"):
+        parse_inference_params({"window_overlap": 0.51})
+    assert parse_inference_params({"window_overlap": 0.5}).window_overlap == 0.5
+    assert parse_inference_params({"window_overlap": 0.0}).window_overlap == 0.0
+
+
 @pytest.mark.parametrize(
     "hp",
     [
