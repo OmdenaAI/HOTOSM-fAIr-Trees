@@ -8,7 +8,13 @@ pytest.importorskip("scipy")
 from fair_trees import evaluate  # noqa: E402
 from fair_trees.dataset import load_fair_dataset, load_regions  # noqa: E402
 from fair_trees.decode import Detections  # noqa: E402
-from fair_trees.evaluate import evaluate_regions, evaluate_units, region_units  # noqa: E402
+from fair_trees.evaluate import (  # noqa: E402
+    ClassScore,
+    class_scores,
+    evaluate_regions,
+    evaluate_units,
+    region_units,
+)
 from fair_trees.params import CLASSES, InferenceParams  # noqa: E402
 from fair_trees.serve import ort_run_fn  # noqa: E402
 
@@ -93,6 +99,34 @@ def test_masked_tree_points_drop_predictions(write_oam_chip, tmp_path, geo, fake
     run = ort_run_fn(fake_session({CENTRE_ANCHOR_800: 5.0}))  # one detection, on the tree without a size
     [unit] = evaluate_regions(run, regions, PARAMS).units
     assert (unit["tp"], unit["fp"], unit["fn"]) == (0, 0, 2)
+
+
+def test_class_scores_match_evaluate_regions(write_region, fake_session):
+    d = write_region("r", boxes_px=[(10, 10, 20, 20)], groups_px=[(123, 123, 133, 133)], classes=CLASSES)
+    regions = load_regions(d.parent)
+    run = ort_run_fn(fake_session({(CENTRE_ANCHOR_800, 1): 5.0}, num_classes=2))
+    scores = class_scores(run, regions, PARAMS)
+    assert list(scores) == list(CLASSES)
+    for label, name in enumerate(CLASSES, start=1):
+        report = evaluate_regions(run, regions, PARAMS, label=label)
+        labels = sum(u["tp"] + u["fn"] for u in report.units)
+        assert scores[name] == ClassScore(report.precision, report.recall, report.f1, labels)
+    assert scores["tree"].labels == 1 and scores["tree_group"] == ClassScore(1.0, 1.0, 1.0, 1)
+
+
+def test_class_scores_use_the_iou_threshold(write_region, fake_session):
+    d = write_region("r", boxes_px=[(123, 123, 133, 138)])  # IoU about 0.67 with the detection
+    regions = load_regions(d.parent)
+    run = ort_run_fn(fake_session({CENTRE_ANCHOR_800: 5.0}))
+    assert class_scores(run, regions, PARAMS)["tree"].f1 == 1.0
+    assert class_scores(run, regions, PARAMS, iou_threshold=0.8)["tree"].f1 == 0.0
+
+
+def test_class_scores_class_without_labels_is_zero(write_region, fake_session):
+    d = write_region("r", boxes_px=[(123, 123, 133, 133)])
+    run = ort_run_fn(fake_session({CENTRE_ANCHOR_800: 5.0}))
+    scores = class_scores(run, load_regions(d.parent), PARAMS)
+    assert scores["tree_group"] == ClassScore(0.0, 0.0, 0.0, 0)
 
 
 def _tree_and_grouped_tree(write_region, classes):
