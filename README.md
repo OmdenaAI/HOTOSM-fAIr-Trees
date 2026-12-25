@@ -24,6 +24,16 @@ uv sync                          # serving core only
 uv sync --extra train --extra test   # everything, CPU torch wheels
 ```
 
+## Changes in 0.2.1
+
+- `train.build_model` takes the checkpoint as bytes as well as a file path.
+- `evaluate.class_scores` gives the precision, recall, F1 and label count of each class (tree, tree_group).
+- The split, inference and training parameter parsers read the keys they know and skip the rest without a
+  warning, so a fAIr payload can carry extra keys. A mistyped key is now ignored silently too, and its
+  default is used.
+- `fine_tune(..., point_crowns=True)` sizes bare OSM tree points with the start model's own detections (see
+  [Per-tree crowns for tree points](#per-tree-crowns-for-tree-points)).
+
 ## Weights
 
 The trained two-class model is on Hugging Face:
