@@ -409,8 +409,11 @@ def load_regions(root: Path) -> list[Region]:
     return sorted(regions, key=lambda r: r.id)
 
 
-def load_fair_dataset(chips: Sequence[Path], labels_path: Path, *, split: str = "train") -> list[Region]:
-    """Regions for a mapper's own chips: one per zoom and 8-connected tile component.
+def load_fair_dataset(
+    chips: Sequence[Path], labels_path: Path, *, split: str = "train", ignore_path: Path | None = None
+) -> list[Region]:
+    """Regions for a mapper's own chips: one per zoom and 8-connected tile component, each with
+    ``ignore_path`` as its ignore file.
 
     The regions label the classes the labels file holds a feature of (tree when it holds none). A fAIr
     dataset has one geometry type, so tree points come without tree_groups and tree_group polygons
@@ -452,7 +455,7 @@ def load_fair_dataset(chips: Sequence[Path], labels_path: Path, *, split: str = 
                 split=split,
                 chips={z: paths},
                 labels_path=Path(labels_path),
-                ignore_path=None,
+                ignore_path=Path(ignore_path) if ignore_path is not None else None,
                 footprint=None,
                 valid_area_m2=len(paths) * (tile_px * gsd) ** 2,
                 classes=classes,

@@ -24,6 +24,16 @@ uv sync                          # serving core only
 uv sync --extra train --extra test   # everything, CPU torch wheels
 ```
 
+## Changes in 0.2.1
+
+- `train.build_model` takes the checkpoint as bytes as well as a file path.
+- `evaluate.class_scores` gives the precision, recall, F1 and label count of each class (tree, tree_group).
+- The split, inference and training parameter parsers read the keys they know and skip the rest without a
+  warning, so a fAIr payload can carry extra keys. A mistyped key is now ignored silently too, and its
+  default is used.
+- `fine_tune(..., point_crowns=True)` sizes bare OSM tree points with the start model's own detections (see
+  [Per-tree crowns for tree points](#per-tree-crowns-for-tree-points)).
+
 ## Weights
 
 The trained two-class model is on Hugging Face:
@@ -64,6 +74,23 @@ print(result.best_checkpoint, result.best_metrics)
 ```
 
 Calling `fine_tune` again on the same `out_dir` resumes an interrupted run, or returns the finished result.
+
+### Per-tree crowns for tree points
+
+Mappers usually give OSM tree points with no `diameter_crown`. By default each such point is a 4 m square and
+any tree without a point is learned as background. With `fine_tune(..., point_crowns=True)` the start model
+first detects trees over each train and val region, on the same `device` as training, with the windows of
+`val_params` and the library's other inference defaults, decoding down to a score of 0.1. Each point then
+takes the detection box that covers it (score at least 0.2, one detection per point, 3 to 9 m). A point
+without one gets a square of the area's median detected crown, which falls back to 4 m below 30 matches.
+Detections scoring at least 0.1 that overlap no label become ignore zones. They are not learned as
+background. The sized labels, the ignore zones and the counts are written to `out_dir/point_crowns/`, and
+`result.point_crowns` points there; a resumed run reuses them when the data, start weights and windows are
+the same. This turns on only when some tree points lack a usable diameter and the file labels them rather
+than masks them, i.e. when fewer than half of its tree points have a diameter. In Nungwi, a fine-tune on
+these crowns gained +0.215 point F1 over the start model (unmapped crowns masked), level on point score with
+a fine-tune on crown boxes drawn by an agentic annotation tool; in Kakuma, whose crowns vary more in size, it
+gained +0.07.
 
 ## Integration tests
 

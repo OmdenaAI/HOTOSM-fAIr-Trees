@@ -3,6 +3,7 @@
 import csv
 import dataclasses
 import hashlib
+import io
 import json
 import logging
 import math
@@ -35,10 +36,13 @@ from fair_trees.dataset import (
     SampleSpec,
     any_label_on_chips,
     load_fair_dataset,
+    load_geojson,
     load_sample,
+    masks_unsized_points,
     plan_epoch,
     sampler_stats,
     total_chips,
+    tree_point_counts,
 )
 from fair_trees.evaluate import (
     PICK_THRESHOLDS,
@@ -58,6 +62,7 @@ from fair_trees.params import (
     parse_model_windows,
     parse_train_params,
 )
+from fair_trees.point_crowns import IGNORE_SCORE, detect_trees, size_point_labels
 from fair_trees.preprocess import preprocess_window
 from fair_trees.serve import RunFn
 
@@ -100,9 +105,12 @@ def _add_group_rows(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return state
 
 
-def build_model(weights: Path | None, *, trainable_layers: int, num_classes: int | None = None) -> RetinaNet:
+def build_model(
+    weights: Path | bytes | None, *, trainable_layers: int, num_classes: int | None = None
+) -> RetinaNet:
     """RetinaNet (ResNet-50 FPN, frozen BN) with 1 or 2 classes; loads `weights` strictly when given.
 
+    `weights` is a checkpoint file's path or its bytes.
     `num_classes` None takes the checkpoint's (1 without weights). A tree-only checkpoint loads into a
     two-class model with its tree rows kept and fresh tree_group rows; the reverse is refused.
     """
@@ -110,15 +118,19 @@ def build_model(weights: Path | None, *, trainable_layers: int, num_classes: int
         raise ValueError(f"trainable_layers must be in 0..5, got {trainable_layers}")
     state = None
     if weights is not None:
-        state = torch.load(weights, map_location="cpu", weights_only=True)
+        if isinstance(weights, bytes):
+            source, file = "checkpoint bytes", io.BytesIO(weights)
+        else:
+            source, file = weights, weights
+        state = torch.load(file, map_location="cpu", weights_only=True)
         # FrozenBatchNorm2d silently drops `num_batches_tracked`, so strict=True alone would
         # accept a trainable-BN checkpoint; reject that layout explicitly.
         if any(k.endswith("num_batches_tracked") for k in state):
-            raise RuntimeError(f"{weights}: trainable batch-norm layout, expected frozen-BN state_dict")
+            raise RuntimeError(f"{source}: trainable batch-norm layout, expected frozen-BN state_dict")
         found = checkpoint_num_classes(state)
         num_classes = num_classes or found
         if found > num_classes:
-            raise ValueError(f"{weights} has {found} classes; it cannot load into a model of {num_classes}")
+            raise ValueError(f"{source} has {found} classes; it cannot load into a model of {num_classes}")
         if found < num_classes:
             state = _add_group_rows(state)
     body = resnet50(weights=None, norm_layer=FrozenBatchNorm2d)
@@ -129,6 +141,10 @@ def build_model(weights: Path | None, *, trainable_layers: int, num_classes: int
     if state is not None:
         model.load_state_dict(state, strict=True)
     return model
+
+
+def _device(name: str | None) -> torch.device:
+    return torch.device(name or ("cuda" if torch.cuda.is_available() else "cpu"))
 
 
 def torch_run_fn(model: RetinaNet, device: torch.device) -> RunFn:
@@ -432,6 +448,8 @@ class TrainResult:
     history: list[dict]
     # the start weights' own thresholds for the model's classes (``thresholds.json`` beside them)
     start_thresholds: dict[str, float] = dataclasses.field(default_factory=dict)
+    # the per-tree crowns folder (``fine_tune(point_crowns=True)``), or None when the run used none
+    point_crowns: Path | None = None
 
     @property
     def thresholds(self) -> dict[str, float]:
@@ -669,7 +687,7 @@ def train(
     if val_params is None:
         val_params = InferenceParams()
     out_dir = Path(out_dir)
-    device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    device = _device(device)
     model = build_model(weights, trainable_layers=cfg.trainable_layers, num_classes=cfg.num_classes)
     model = model.to(device).train()
     num_classes = model.head.classification_head.num_classes
@@ -907,6 +925,75 @@ def fair_data_hash(train_chips: Sequence[Path], val_chips: Sequence[Path], label
     return h.hexdigest()
 
 
+_POINT_CROWN_FILES = ("labels.geojson", "ignore.geojson", "stats.json", "key.json")
+
+
+def _point_crowns(
+    regions: Sequence[Region],
+    labels_path: Path,
+    *,
+    weights: Path,
+    out_dir: Path,
+    val_params: InferenceParams | None,
+    device: str | None,
+    resume: bool,
+    manifest_hash: str,
+) -> Path | None:
+    """Size the labels' tree points without a diameter by the start model's detections over the train and
+    val ``regions`` (``point_crowns.size_point_labels``) and write ``labels.geojson``, ``ignore.geojson`` and
+    ``stats.json`` to ``out_dir/point_crowns``; that folder, or None when no point needs a size or the file
+    masks those points (``masks_unsized_points``). On resume, the files of an earlier run are reused when
+    its ``key.json`` (the manifest hash, the start weights' hash and the detection windows and threshold)
+    matches; otherwise the points are sized again.
+
+    The detection pass decodes down to ``IGNORE_SCORE`` at the library's inference defaults; only the
+    windows come from `val_params`, so a caller's higher threshold cannot drop the ignore zones."""
+    labels = load_geojson(labels_path)
+    _, unsized = tree_point_counts(labels)
+    if not unsized:
+        logger.info("point crowns: every tree point has a size, the labels are used as they are")
+        return None
+    if masks_unsized_points(labels):
+        logger.info("point crowns: half or more of the tree points have a size, the rest are masked")
+        return None
+    base = val_params or InferenceParams()
+    params = dataclasses.replace(
+        InferenceParams(),
+        window_m=base.window_m,
+        group_window_m=base.group_window_m,
+        confidence_threshold=IGNORE_SCORE,
+    )
+    model = build_model(weights, trainable_layers=0)
+    key = {
+        "manifest_hash": manifest_hash,
+        "weights_hash": state_hash(model.state_dict()),
+        "window_m": params.window_m,
+        "group_window_m": params.group_window_m,
+        "confidence_threshold": params.confidence_threshold,
+    }
+    folder = Path(out_dir) / "point_crowns"
+    if all((folder / name).is_file() for name in _POINT_CROWN_FILES):
+        if not resume:
+            logger.info("point crowns: a fresh start (resume=False), sizing the points again")
+        elif json.loads((folder / "key.json").read_text()) == key:
+            logger.info(f"point crowns: reused the earlier run's files in {folder}")
+            return folder
+        else:
+            logger.info("point crowns: the data, start weights or windows changed, sizing the points again")
+    elif any((folder / name).is_file() for name in _POINT_CROWN_FILES):
+        logger.info(f"point crowns: files are missing in {folder}, sizing the points again")
+    run_fn = torch_run_fn(model, _device(device))
+    sized, ignore, stats = size_point_labels(labels, detect_trees(run_fn, regions, params))
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "key.json").unlink(missing_ok=True)  # written last: a half-written folder is never reused
+    (folder / "labels.geojson").write_text(json.dumps(sized))
+    (folder / "ignore.geojson").write_text(json.dumps(ignore))
+    (folder / "stats.json").write_text(json.dumps(stats, indent=2) + "\n")
+    (folder / "key.json").write_text(json.dumps(key, indent=2) + "\n")
+    logger.info(f"point crowns for {unsized} tree points without a size: {json.dumps(stats)}")
+    return folder
+
+
 def fine_tune(
     train_chips: Sequence[Path],
     val_chips: Sequence[Path],
@@ -917,6 +1004,7 @@ def fine_tune(
     out_dir: Path,
     on_epoch_end=None,
     resume: bool = True,
+    point_crowns: bool = False,
     **train_kwargs,
 ) -> TrainResult:
     """Fine-tune on a mapper's chips, already split into train and val by fAIr; no internal re-split.
@@ -925,16 +1013,38 @@ def fine_tune(
     dataset is never filtered out by the base-training defaults. Unless given, the manifest hash covers
     the chip files, their split and the labels, so a resume on changed data is refused. Labels that fall
     on no train chip are refused before training (see `train`).
+
+    With `point_crowns`, tree points without a usable diameter (when the file labels them rather than
+    masks them) get per-tree crowns from the start model's own detections over each train and val region
+    (on the training `device`, with the windows of `val_params`), and confident detections on no label
+    become ignore zones (``_point_crowns``, ``fair_trees.point_crowns``). Training then reads the sized
+    labels; the manifest hash still covers the original labels file.
     """
     train_kwargs.setdefault("manifest_hash", fair_data_hash(train_chips, val_chips, labels_path))
     hp = hyperparameters or {}
     cfg = parse_train_params(hyperparameters)
     train_regions = load_fair_dataset(train_chips, labels_path, split="train")
     val_regions = load_fair_dataset(val_chips, labels_path, split="val")
+    crowns = None
+    if point_crowns:
+        crowns = _point_crowns(
+            [*train_regions, *val_regions],
+            labels_path,
+            weights=weights,
+            out_dir=out_dir,
+            val_params=train_kwargs.get("val_params"),
+            device=train_kwargs.get("device"),
+            resume=resume,
+            manifest_hash=train_kwargs["manifest_hash"],
+        )
+    if crowns is not None:
+        sized, ignore = crowns / "labels.geojson", crowns / "ignore.geojson"
+        train_regions = load_fair_dataset(train_chips, sized, split="train", ignore_path=ignore)
+        val_regions = load_fair_dataset(val_chips, sized, split="val", ignore_path=ignore)
     if hp.get("zoom_weights") is None:
         zooms = sorted({z for r in train_regions for z in r.chips})
         cfg = dataclasses.replace(cfg, zoom_weights={z: 1.0 for z in zooms})
-    return train(
+    result = train(
         cfg,
         train_regions,
         val_regions,
@@ -944,3 +1054,4 @@ def fine_tune(
         resume=resume,
         **train_kwargs,
     )
+    return result if crowns is None else dataclasses.replace(result, point_crowns=crowns)
