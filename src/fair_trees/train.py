@@ -3,6 +3,7 @@
 import csv
 import dataclasses
 import hashlib
+import io
 import json
 import logging
 import math
@@ -100,9 +101,12 @@ def _add_group_rows(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return state
 
 
-def build_model(weights: Path | None, *, trainable_layers: int, num_classes: int | None = None) -> RetinaNet:
+def build_model(
+    weights: Path | bytes | None, *, trainable_layers: int, num_classes: int | None = None
+) -> RetinaNet:
     """RetinaNet (ResNet-50 FPN, frozen BN) with 1 or 2 classes; loads `weights` strictly when given.
 
+    `weights` is a checkpoint file's path or its bytes.
     `num_classes` None takes the checkpoint's (1 without weights). A tree-only checkpoint loads into a
     two-class model with its tree rows kept and fresh tree_group rows; the reverse is refused.
     """
@@ -110,15 +114,19 @@ def build_model(weights: Path | None, *, trainable_layers: int, num_classes: int
         raise ValueError(f"trainable_layers must be in 0..5, got {trainable_layers}")
     state = None
     if weights is not None:
-        state = torch.load(weights, map_location="cpu", weights_only=True)
+        if isinstance(weights, bytes):
+            source, file = "checkpoint bytes", io.BytesIO(weights)
+        else:
+            source, file = weights, weights
+        state = torch.load(file, map_location="cpu", weights_only=True)
         # FrozenBatchNorm2d silently drops `num_batches_tracked`, so strict=True alone would
         # accept a trainable-BN checkpoint; reject that layout explicitly.
         if any(k.endswith("num_batches_tracked") for k in state):
-            raise RuntimeError(f"{weights}: trainable batch-norm layout, expected frozen-BN state_dict")
+            raise RuntimeError(f"{source}: trainable batch-norm layout, expected frozen-BN state_dict")
         found = checkpoint_num_classes(state)
         num_classes = num_classes or found
         if found > num_classes:
-            raise ValueError(f"{weights} has {found} classes; it cannot load into a model of {num_classes}")
+            raise ValueError(f"{source} has {found} classes; it cannot load into a model of {num_classes}")
         if found < num_classes:
             state = _add_group_rows(state)
     body = resnet50(weights=None, norm_layer=FrozenBatchNorm2d)
