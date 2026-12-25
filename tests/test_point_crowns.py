@@ -6,7 +6,7 @@ import pytest
 from pyproj import Transformer
 
 from fair_trees import point_crowns as pc
-from fair_trees.dataset import load_fair_dataset
+from fair_trees.dataset import load_fair_dataset, load_regions
 from fair_trees.decode import Detections
 from fair_trees.params import InferenceParams
 
@@ -217,22 +217,50 @@ def test_size_point_labels_stats_keys():
 STUB_BOX = (10.0, 20.0, 40.0, 50.0)
 
 
-def test_detect_trees_covers_each_split(monkeypatch, write_oam_chip):
-    chips = [write_oam_chip(2**19 + i, 2**19, 20) for i in (0, 4)]
-    seen = []
-
+def _stub_predict(monkeypatch, seen):
     def fake_predict(run_fn, mosaic, params):
-        seen.append(params)
+        seen.append((mosaic, params))
         return Detections(np.asarray([STUB_BOX], np.float32), np.asarray([0.7], np.float32))
 
     monkeypatch.setattr(pc, "predict_mosaic", fake_predict)
+
+
+def test_detect_trees_one_mosaic_per_region_with_its_split(monkeypatch, write_oam_chip, geo, tmp_path):
+    chips = [write_oam_chip(2**19 + i, 2**19, 20) for i in (0, 4, 8)]
+    labels = tmp_path / "labels.geojson"
+    labels.write_text(json.dumps(geo.feature_collection([geo.box_polygon((10, 10, 20, 20))])))
+    # two separate train tile groups and one val chip
+    regions = load_fair_dataset(chips[:2], labels) + load_fair_dataset(chips[2:], labels, split="val")
+    seen = []
+    _stub_predict(monkeypatch, seen)
     params = InferenceParams(window_m=60.0)
-    got = pc.detect_trees(None, {"train": chips[:1], "val": chips[1:]}, params)
-    assert [split for _, _, split in got] == ["train", "val"]
-    assert [score for _, score, _ in got] == pytest.approx([0.7, 0.7])
-    assert seen == [params, params]
-    west, south, east, north = got[0][0]
-    assert west < east and south < north and got[1][0][0] > east  # the val chip is four tiles east
+    got = pc.detect_trees(None, regions, params)
+    assert len(seen) == 3 and all(p == params for _, p in seen)
+    assert len({m.transform_3857.c for m, _ in seen}) == 3  # each mosaic starts at its own chip
+    assert [split for _, _, split in got] == ["train", "train", "val"]
+    assert [score for _, score, _ in got] == pytest.approx([0.7, 0.7, 0.7])
+    wests = [box[0] for box, _, _ in got]
+    assert wests == sorted(wests) and all(box[0] < box[2] and box[1] < box[3] for box, _, _ in got)
+
+
+def test_detect_trees_reads_a_region_at_z20_only(monkeypatch, write_region):
+    d = write_region("r", tiles=((0, 0),), z=20)
+    write_region("r", tiles=((0, 0),), z=19)
+    (region,) = load_regions(d.parent)
+    assert sorted(region.chips) == [19, 20]
+    seen = []
+    _stub_predict(monkeypatch, seen)
+    got = pc.detect_trees(None, [region], InferenceParams())
+    assert [m.z for m, _ in seen] == [20] and len(got) == 1
+
+
+def test_detect_trees_reads_a_region_without_z20_at_its_lowest_zoom(monkeypatch, write_region):
+    d = write_region("r", tiles=((0, 0),), z=21)
+    write_region("r", tiles=((0, 0),), z=19)
+    seen = []
+    _stub_predict(monkeypatch, seen)
+    pc.detect_trees(None, load_regions(d.parent), InferenceParams())
+    assert [m.z for m, _ in seen] == [19]
 
 
 # --- fine_tune
@@ -328,7 +356,10 @@ def test_fine_tune_point_crowns_writes_folder(
         return real_train(cfg, train_regions, val_regions, **kw)
 
     monkeypatch.setattr(T, "train", spy_train)
-    params = InferenceParams(window_m=60.0)
+    # the detection pass takes only the windows from the val params: it decodes down to the ignore score
+    params = InferenceParams(
+        window_m=60.0, group_window_m=100.0, confidence_threshold=0.5, class_thresholds=(0.6, 0.6)
+    )
     out = tmp_path / "ft"
     with caplog.at_level(logging.INFO, logger="fair_trees.train"):
         res = _fine_tune(
@@ -337,7 +368,8 @@ def test_fine_tune_point_crowns_writes_folder(
     folder = out / "point_crowns"
     assert res.point_crowns == folder
     assert sorted(p.name for p in folder.iterdir()) == ["ignore.geojson", "labels.geojson", "stats.json"]
-    assert calls and all(p == params for p in calls)  # the train and val mosaics at the val params
+    want = InferenceParams(window_m=60.0, group_window_m=100.0, confidence_threshold=pc.IGNORE_SCORE)
+    assert len(calls) == 2 and all(p == want for p in calls)  # the train and the val region
     stats = json.loads((folder / "stats.json").read_text())
     assert stats["matched"]["train"] == 1 and stats["unmapped"] >= 1
     sized = json.loads((folder / "labels.geojson").read_text())
@@ -376,3 +408,21 @@ def test_load_fair_dataset_passes_the_ignore_file(write_oam_chip, geo, tmp_path)
     ignore = tmp_path / "ignore.geojson"
     assert load_fair_dataset(chips, labels)[0].ignore_path is None
     assert load_fair_dataset(chips, labels, ignore_path=ignore)[0].ignore_path == ignore
+
+
+def test_fine_tune_point_crowns_reused_on_resume(
+    train_module, monkeypatch, point_dataset, start_weights, tmp_path, caplog
+):
+    T = train_module
+    chips, labels = point_dataset
+    calls = []
+    _stub_detections(monkeypatch, calls)
+    out = tmp_path / "ft"
+    first = _fine_tune(T, monkeypatch, chips, labels, start_weights, out, point_crowns=True)
+    written = {p.name: p.read_text() for p in first.point_crowns.iterdir()}
+    calls.clear()
+    with caplog.at_level(logging.INFO, logger="fair_trees.train"):
+        again = _fine_tune(T, monkeypatch, chips, labels, start_weights, out, point_crowns=True)
+    assert calls == [] and again.point_crowns == first.point_crowns
+    assert {p.name: p.read_text() for p in again.point_crowns.iterdir()} == written
+    assert "reused" in caplog.text

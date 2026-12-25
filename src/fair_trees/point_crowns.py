@@ -21,12 +21,11 @@ from __future__ import annotations
 import copy
 import math
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 
 import numpy as np
 from pyproj import Transformer
 
-from fair_trees.dataset import DEFAULT_CROWN_M, _label_of, crown_diameter_m
+from fair_trees.dataset import DEFAULT_CROWN_M, Region, _label_of, crown_diameter_m
 from fair_trees.georef import mosaic_px_to_4326_rings
 from fair_trees.params import InferenceParams
 from fair_trees.preprocess import mosaic_chips
@@ -293,15 +292,16 @@ def size_point_labels(labels: dict, detections: Sequence[Detection]) -> tuple[di
     return sized, ignore, stats
 
 
-def detect_trees(
-    run_fn: RunFn, chips: Mapping[str, Sequence[Path]], params: InferenceParams
-) -> list[Detection]:
-    """The tree detections over each split's chip mosaics: (EPSG:4326 box ``[w, s, e, n]``, score, split)."""
+def detect_trees(run_fn: RunFn, regions: Sequence[Region], params: InferenceParams) -> list[Detection]:
+    """The tree detections over each region's mosaic: (EPSG:4326 box ``[w, s, e, n]``, score, the region's
+    split). A region is read at z20 when it has it, else at its lowest zoom, so the same ground is not
+    detected twice."""
     out = []
-    for split, paths in chips.items():
-        for mosaic in mosaic_chips(paths, use_sidecar=False):
+    for region in regions:
+        z = 20 if 20 in region.chips else min(region.chips)
+        for mosaic in mosaic_chips(region.chips[z], use_sidecar=False):
             det = predict_mosaic(run_fn, mosaic, params)
             for ring, score in zip(mosaic_px_to_4326_rings(det.boxes, mosaic), det.scores, strict=True):
                 ring = np.asarray(ring, np.float64)
-                out.append((np.concatenate([ring.min(axis=0), ring.max(axis=0)]), float(score), split))
+                out.append((np.concatenate([ring.min(axis=0), ring.max(axis=0)]), float(score), region.split))
     return out
