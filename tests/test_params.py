@@ -204,10 +204,27 @@ def test_augment_nested():
     assert p.augment == AugmentParams(crop_m=(40.0, 60.0), flips=True)
 
 
-def test_unknown_keys_warn(caplog):
-    with caplog.at_level(logging.WARNING, logger="fair_trees.params"):
+def test_unknown_keys_are_skipped_quietly(caplog):
+    settings = {
+        "val_ratio": 0.2,
+        "block_size": 4,
+        "confidence_threshold": 0.175,
+        "window_overlap": 0.125,
+        "edge_band": 0.02,
+        "epochs": 3,
+    }
+    with caplog.at_level(logging.WARNING):
+        train = parse_train_params(settings)
+        parse_split_params(settings)
         parse_inference_params({"windw_m": 50})
-    assert "windw_m" in caplog.text
+        parse_train_params({"augment": {"flipz": True}})
+    assert train.epochs == 3
+    assert not caplog.records
+
+
+def test_known_key_with_bad_value_still_raises():
+    with pytest.raises(ValueError, match="epochs"):
+        parse_train_params({"epochs": "many", "val_ratio": 0.2})
 
 
 def test_onnx_names():
