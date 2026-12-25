@@ -36,10 +36,13 @@ from fair_trees.dataset import (
     SampleSpec,
     any_label_on_chips,
     load_fair_dataset,
+    load_geojson,
     load_sample,
+    masks_unsized_points,
     plan_epoch,
     sampler_stats,
     total_chips,
+    tree_point_counts,
 )
 from fair_trees.evaluate import (
     PICK_THRESHOLDS,
@@ -59,6 +62,7 @@ from fair_trees.params import (
     parse_model_windows,
     parse_train_params,
 )
+from fair_trees.point_crowns import detect_trees, size_point_labels
 from fair_trees.preprocess import preprocess_window
 from fair_trees.serve import RunFn
 
@@ -137,6 +141,10 @@ def build_model(
     if state is not None:
         model.load_state_dict(state, strict=True)
     return model
+
+
+def _device(name: str | None) -> torch.device:
+    return torch.device(name or ("cuda" if torch.cuda.is_available() else "cpu"))
 
 
 def torch_run_fn(model: RetinaNet, device: torch.device) -> RunFn:
@@ -440,6 +448,8 @@ class TrainResult:
     history: list[dict]
     # the start weights' own thresholds for the model's classes (``thresholds.json`` beside them)
     start_thresholds: dict[str, float] = dataclasses.field(default_factory=dict)
+    # the per-tree crowns folder (``fine_tune(point_crowns=True)``), or None when the run used none
+    point_crowns: Path | None = None
 
     @property
     def thresholds(self) -> dict[str, float]:
@@ -677,7 +687,7 @@ def train(
     if val_params is None:
         val_params = InferenceParams()
     out_dir = Path(out_dir)
-    device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    device = _device(device)
     model = build_model(weights, trainable_layers=cfg.trainable_layers, num_classes=cfg.num_classes)
     model = model.to(device).train()
     num_classes = model.head.classification_head.num_classes
@@ -915,6 +925,42 @@ def fair_data_hash(train_chips: Sequence[Path], val_chips: Sequence[Path], label
     return h.hexdigest()
 
 
+def _point_crowns(
+    train_chips: Sequence[Path],
+    val_chips: Sequence[Path],
+    labels_path: Path,
+    *,
+    weights: Path,
+    out_dir: Path,
+    val_params: InferenceParams | None,
+    device: str | None,
+) -> Path | None:
+    """Size the labels' tree points without a diameter by the start model's detections over the train and
+    val chips (``point_crowns.size_point_labels``) and write ``labels.geojson``, ``ignore.geojson`` and
+    ``stats.json`` to ``out_dir/point_crowns``; that folder, or None when no point needs a size or the file
+    masks those points (``masks_unsized_points``)."""
+    labels = load_geojson(labels_path)
+    _, unsized = tree_point_counts(labels)
+    if not unsized:
+        logger.info("point crowns: every tree point has a size, the labels are used as they are")
+        return None
+    if masks_unsized_points(labels):
+        logger.info("point crowns: half or more of the tree points have a size, the rest are masked")
+        return None
+    run_fn = torch_run_fn(build_model(weights, trainable_layers=0), _device(device))
+    detections = detect_trees(
+        run_fn, {"train": train_chips, "val": val_chips}, val_params or InferenceParams()
+    )
+    sized, ignore, stats = size_point_labels(labels, detections)
+    folder = Path(out_dir) / "point_crowns"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "labels.geojson").write_text(json.dumps(sized))
+    (folder / "ignore.geojson").write_text(json.dumps(ignore))
+    (folder / "stats.json").write_text(json.dumps(stats, indent=2) + "\n")
+    logger.info(f"point crowns for {unsized} tree points without a size: {json.dumps(stats)}")
+    return folder
+
+
 def fine_tune(
     train_chips: Sequence[Path],
     val_chips: Sequence[Path],
@@ -925,6 +971,7 @@ def fine_tune(
     out_dir: Path,
     on_epoch_end=None,
     resume: bool = True,
+    point_crowns: bool = False,
     **train_kwargs,
 ) -> TrainResult:
     """Fine-tune on a mapper's chips, already split into train and val by fAIr; no internal re-split.
@@ -933,16 +980,37 @@ def fine_tune(
     dataset is never filtered out by the base-training defaults. Unless given, the manifest hash covers
     the chip files, their split and the labels, so a resume on changed data is refused. Labels that fall
     on no train chip are refused before training (see `train`).
+
+    With `point_crowns`, tree points without a usable diameter (when the file labels them rather than
+    masks them) get per-tree crowns from the start model's own detections at the `val_params` and
+    `device` training uses, and confident detections on no label become ignore zones (``_point_crowns``,
+    ``fair_trees.point_crowns``). Training then reads the sized labels; the manifest hash still covers
+    the original labels file.
     """
     train_kwargs.setdefault("manifest_hash", fair_data_hash(train_chips, val_chips, labels_path))
     hp = hyperparameters or {}
     cfg = parse_train_params(hyperparameters)
-    train_regions = load_fair_dataset(train_chips, labels_path, split="train")
-    val_regions = load_fair_dataset(val_chips, labels_path, split="val")
+    crowns = None
+    if point_crowns:
+        crowns = _point_crowns(
+            train_chips,
+            val_chips,
+            labels_path,
+            weights=weights,
+            out_dir=out_dir,
+            val_params=train_kwargs.get("val_params"),
+            device=train_kwargs.get("device"),
+        )
+    if crowns is not None:
+        labels_path, ignore_path = crowns / "labels.geojson", crowns / "ignore.geojson"
+    else:
+        ignore_path = None
+    train_regions = load_fair_dataset(train_chips, labels_path, split="train", ignore_path=ignore_path)
+    val_regions = load_fair_dataset(val_chips, labels_path, split="val", ignore_path=ignore_path)
     if hp.get("zoom_weights") is None:
         zooms = sorted({z for r in train_regions for z in r.chips})
         cfg = dataclasses.replace(cfg, zoom_weights={z: 1.0 for z in zooms})
-    return train(
+    result = train(
         cfg,
         train_regions,
         val_regions,
@@ -952,3 +1020,4 @@ def fine_tune(
         resume=resume,
         **train_kwargs,
     )
+    return result if crowns is None else dataclasses.replace(result, point_crowns=crowns)

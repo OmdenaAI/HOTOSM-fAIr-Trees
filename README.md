@@ -65,6 +65,20 @@ print(result.best_checkpoint, result.best_metrics)
 
 Calling `fine_tune` again on the same `out_dir` resumes an interrupted run, or returns the finished result.
 
+### Per-tree crowns for tree points
+
+Mappers usually give OSM tree points with no `diameter_crown`. By default each such point is a 4 m square and
+any tree without a point is learned as background. With `fine_tune(..., point_crowns=True)` the start model
+first detects trees over the train and val chips, at the same `val_params` and `device` as validation. Each
+point then takes the detection box that covers it (score at least 0.2, one detection per point, 3 to 9 m).
+A point without one gets a square of the area's median detected crown, which falls back to 4 m below 30
+matches. Detections scoring at least 0.1 that overlap no label become ignore zones. They are not learned as
+background. The sized labels, the ignore zones and the counts are written to `out_dir/point_crowns/`, and
+`result.point_crowns` points there. This turns on only when some tree points lack a usable diameter and the
+file labels them rather than masks them, i.e. when fewer than half of its tree points have a diameter. In a
+test on Nungwi's OSM points, a fine-tune on these crowns matched one on crown boxes drawn by an agentic
+annotation tool, on the point score.
+
 ## Integration tests
 
 The opt-in parity tests need two local downloads (`weights/NEON.pt` and `tests/data_local/OSBS_029.tif`).
