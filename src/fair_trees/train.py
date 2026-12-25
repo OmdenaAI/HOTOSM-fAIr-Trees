@@ -925,7 +925,7 @@ def fair_data_hash(train_chips: Sequence[Path], val_chips: Sequence[Path], label
     return h.hexdigest()
 
 
-_POINT_CROWN_FILES = ("labels.geojson", "ignore.geojson", "stats.json")
+_POINT_CROWN_FILES = ("labels.geojson", "ignore.geojson", "stats.json", "key.json")
 
 
 def _point_crowns(
@@ -937,11 +937,14 @@ def _point_crowns(
     val_params: InferenceParams | None,
     device: str | None,
     resume: bool,
+    manifest_hash: str,
 ) -> Path | None:
     """Size the labels' tree points without a diameter by the start model's detections over the train and
     val ``regions`` (``point_crowns.size_point_labels``) and write ``labels.geojson``, ``ignore.geojson`` and
     ``stats.json`` to ``out_dir/point_crowns``; that folder, or None when no point needs a size or the file
-    masks those points (``masks_unsized_points``). On resume, the files of an earlier run are reused.
+    masks those points (``masks_unsized_points``). On resume, the files of an earlier run are reused when
+    its ``key.json`` (the manifest hash, the start weights' hash and the detection windows and threshold)
+    matches; otherwise the points are sized again.
 
     The detection pass decodes down to ``IGNORE_SCORE`` at the library's inference defaults; only the
     windows come from `val_params`, so a caller's higher threshold cannot drop the ignore zones."""
@@ -953,10 +956,6 @@ def _point_crowns(
     if masks_unsized_points(labels):
         logger.info("point crowns: half or more of the tree points have a size, the rest are masked")
         return None
-    folder = Path(out_dir) / "point_crowns"
-    if resume and all((folder / name).is_file() for name in _POINT_CROWN_FILES):
-        logger.info(f"point crowns: reused the earlier run's files in {folder}")
-        return folder
     base = val_params or InferenceParams()
     params = dataclasses.replace(
         InferenceParams(),
@@ -964,12 +963,31 @@ def _point_crowns(
         group_window_m=base.group_window_m,
         confidence_threshold=IGNORE_SCORE,
     )
-    run_fn = torch_run_fn(build_model(weights, trainable_layers=0), _device(device))
+    model = build_model(weights, trainable_layers=0)
+    key = {
+        "manifest_hash": manifest_hash,
+        "weights_hash": state_hash(model.state_dict()),
+        "window_m": params.window_m,
+        "group_window_m": params.group_window_m,
+        "confidence_threshold": params.confidence_threshold,
+    }
+    folder = Path(out_dir) / "point_crowns"
+    if all((folder / name).is_file() for name in _POINT_CROWN_FILES):
+        if not resume:
+            logger.info("point crowns: a fresh start (resume=False), sizing the points again")
+        elif json.loads((folder / "key.json").read_text()) == key:
+            logger.info(f"point crowns: reused the earlier run's files in {folder}")
+            return folder
+        else:
+            logger.info("point crowns: the data, start weights or windows changed, sizing the points again")
+    run_fn = torch_run_fn(model, _device(device))
     sized, ignore, stats = size_point_labels(labels, detect_trees(run_fn, regions, params))
     folder.mkdir(parents=True, exist_ok=True)
+    (folder / "key.json").unlink(missing_ok=True)  # written last: a half-written folder is never reused
     (folder / "labels.geojson").write_text(json.dumps(sized))
     (folder / "ignore.geojson").write_text(json.dumps(ignore))
     (folder / "stats.json").write_text(json.dumps(stats, indent=2) + "\n")
+    (folder / "key.json").write_text(json.dumps(key, indent=2) + "\n")
     logger.info(f"point crowns for {unsized} tree points without a size: {json.dumps(stats)}")
     return folder
 
@@ -1015,6 +1033,7 @@ def fine_tune(
             val_params=train_kwargs.get("val_params"),
             device=train_kwargs.get("device"),
             resume=resume,
+            manifest_hash=train_kwargs["manifest_hash"],
         )
     if crowns is not None:
         sized, ignore = crowns / "labels.geojson", crowns / "ignore.geojson"

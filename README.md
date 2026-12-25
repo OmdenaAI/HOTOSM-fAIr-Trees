@@ -85,10 +85,11 @@ takes the detection box that covers it (score at least 0.2, one detection per po
 without one gets a square of the area's median detected crown, which falls back to 4 m below 30 matches.
 Detections scoring at least 0.1 that overlap no label become ignore zones. They are not learned as
 background. The sized labels, the ignore zones and the counts are written to `out_dir/point_crowns/`, and
-`result.point_crowns` points there; a resumed run reuses them. This turns on only when some tree points lack
-a usable diameter and the file labels them rather than masks them, i.e. when fewer than half of its tree
-points have a diameter. In Nungwi, a fine-tune on these crowns matched one on crown boxes drawn by an agentic
-annotation tool, on the point score. In an area whose crowns vary more in size, the gain was smaller.
+`result.point_crowns` points there; a resumed run reuses them when the data, start weights and windows are
+the same. This turns on only when some tree points lack a usable diameter and the file labels them rather
+than masks them, i.e. when fewer than half of its tree points have a diameter. In Nungwi, a fine-tune on these crowns gained +0.215 point F1 over the start model and
+matched a fine-tune on crown boxes drawn by an agentic annotation tool. In Kakuma, whose crowns vary more in
+size, it gained +0.07 point F1 over the start model.
 
 ## Integration tests
 

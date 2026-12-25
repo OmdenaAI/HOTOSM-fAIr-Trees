@@ -367,7 +367,12 @@ def test_fine_tune_point_crowns_writes_folder(
         )
     folder = out / "point_crowns"
     assert res.point_crowns == folder
-    assert sorted(p.name for p in folder.iterdir()) == ["ignore.geojson", "labels.geojson", "stats.json"]
+    assert sorted(p.name for p in folder.iterdir()) == [
+        "ignore.geojson",
+        "key.json",
+        "labels.geojson",
+        "stats.json",
+    ]
     want = InferenceParams(window_m=60.0, group_window_m=100.0, confidence_threshold=pc.IGNORE_SCORE)
     assert len(calls) == 2 and all(p == want for p in calls)  # the train and the val region
     stats = json.loads((folder / "stats.json").read_text())
@@ -426,3 +431,75 @@ def test_fine_tune_point_crowns_reused_on_resume(
     assert calls == [] and again.point_crowns == first.point_crowns
     assert {p.name: p.read_text() for p in again.point_crowns.iterdir()} == written
     assert "reused" in caplog.text
+    assert set(_crowns_key(out)) == {
+        "manifest_hash",
+        "weights_hash",
+        "window_m",
+        "group_window_m",
+        "confidence_threshold",
+    }
+
+
+class _Refused(Exception):
+    pass
+
+
+def _refusing_train(*args, **kwargs):
+    raise _Refused("refused before the first checkpoint")
+
+
+def _crowns_key(out):
+    return json.loads((out / "point_crowns" / "key.json").read_text())
+
+
+def test_fine_tune_point_crowns_redetected_when_labels_change_before_a_checkpoint(
+    train_module, monkeypatch, point_dataset, geo, start_weights, tmp_path, caplog
+):
+    T = train_module
+    chips, labels = point_dataset
+    calls = []
+    _stub_detections(monkeypatch, calls)
+    out = tmp_path / "ft"
+    real_train = T.train
+    monkeypatch.setattr(T, "train", _refusing_train)
+    with pytest.raises(_Refused):
+        _fine_tune(T, monkeypatch, chips, labels, start_weights, out, point_crowns=True)
+    first_key = _crowns_key(out)
+    # the labels are fixed (one more tree) and the run is started again in the same out_dir
+    fc = json.loads(labels.read_text())
+    fc["features"].append(geo.point_feature((220, 120), tags={"natural": "tree"}))
+    labels.write_text(json.dumps(fc))
+    monkeypatch.setattr(T, "train", real_train)
+    calls.clear()
+    with caplog.at_level(logging.INFO, logger="fair_trees.train"):
+        res = _fine_tune(T, monkeypatch, chips, labels, start_weights, out, point_crowns=True)
+    assert calls and "changed" in caplog.text
+    assert len(json.loads((res.point_crowns / "labels.geojson").read_text())["features"]) == 4
+    assert _crowns_key(out)["manifest_hash"] != first_key["manifest_hash"]
+    assert _crowns_key(out)["manifest_hash"] == T.fair_data_hash(chips[:3], chips[3:], labels)
+
+
+def test_fine_tune_point_crowns_redetected_when_weights_change(
+    train_module, monkeypatch, point_dataset, start_weights, tmp_path
+):
+    import torch
+
+    T = train_module
+    chips, labels = point_dataset
+    calls = []
+    _stub_detections(monkeypatch, calls)
+    out = tmp_path / "ft"
+    monkeypatch.setattr(T, "train", _refusing_train)
+    with pytest.raises(_Refused):
+        _fine_tune(T, monkeypatch, chips, labels, start_weights, out, point_crowns=True)
+    with pytest.raises(_Refused):
+        _fine_tune(T, monkeypatch, chips, labels, start_weights, out, point_crowns=True)
+    assert len(calls) == 2  # same data, weights and windows: the second run reused the crowns
+    torch.manual_seed(1)
+    other = tmp_path / "other.pt"
+    torch.save(T.build_model(None, trainable_layers=0).state_dict(), other)
+    first_key = _crowns_key(out)
+    with pytest.raises(_Refused):
+        _fine_tune(T, monkeypatch, chips, labels, other, out, point_crowns=True)
+    assert len(calls) == 4
+    assert _crowns_key(out)["weights_hash"] != first_key["weights_hash"]
