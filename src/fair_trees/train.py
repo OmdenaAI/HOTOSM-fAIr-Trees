@@ -980,6 +980,8 @@ def _point_crowns(
             return folder
         else:
             logger.info("point crowns: the data, start weights or windows changed, sizing the points again")
+    elif any((folder / name).is_file() for name in _POINT_CROWN_FILES):
+        logger.info(f"point crowns: files are missing in {folder}, sizing the points again")
     run_fn = torch_run_fn(model, _device(device))
     sized, ignore, stats = size_point_labels(labels, detect_trees(run_fn, regions, params))
     folder.mkdir(parents=True, exist_ok=True)

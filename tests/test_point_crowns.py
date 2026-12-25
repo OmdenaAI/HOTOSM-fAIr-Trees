@@ -503,3 +503,22 @@ def test_fine_tune_point_crowns_redetected_when_weights_change(
         _fine_tune(T, monkeypatch, chips, labels, other, out, point_crowns=True)
     assert len(calls) == 4
     assert _crowns_key(out)["weights_hash"] != first_key["weights_hash"]
+
+
+def test_fine_tune_point_crowns_redetected_when_files_are_missing(
+    train_module, monkeypatch, point_dataset, start_weights, tmp_path, caplog
+):
+    T = train_module
+    chips, labels = point_dataset
+    calls = []
+    _stub_detections(monkeypatch, calls)
+    out = tmp_path / "ft"
+    monkeypatch.setattr(T, "train", _refusing_train)
+    with pytest.raises(_Refused):
+        _fine_tune(T, monkeypatch, chips, labels, start_weights, out, point_crowns=True)
+    (out / "point_crowns" / "key.json").unlink()  # as a run that stopped while writing
+    calls.clear()
+    with caplog.at_level(logging.INFO, logger="fair_trees.train"), pytest.raises(_Refused):
+        _fine_tune(T, monkeypatch, chips, labels, start_weights, out, point_crowns=True)
+    assert calls and "files are missing" in caplog.text
+    assert (out / "point_crowns" / "key.json").is_file()
