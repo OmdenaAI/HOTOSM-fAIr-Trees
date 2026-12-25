@@ -404,6 +404,29 @@ def evaluate_regions(
     )
 
 
+@dataclass(frozen=True)
+class ClassScore:
+    """One class's precision, recall, F1 and number of ground-truth boxes."""
+
+    precision: float
+    recall: float
+    f1: float
+    labels: int
+
+
+def class_scores(
+    run_fn: RunFn, regions: Sequence[Region], params: InferenceParams, *, iou_threshold: float = 0.4
+) -> dict[str, ClassScore]:
+    """``evaluate_regions`` for every class, keyed by its ``CLASSES`` name; a class no region labels is all
+    zeros."""
+    scores = {}
+    for label, name in enumerate(CLASSES, start=1):
+        report = evaluate_regions(run_fn, regions, params, iou_threshold=iou_threshold, label=label)
+        n_labels = sum(c.tp + c.fn for c in report.unit_counts())
+        scores[name] = ClassScore(report.precision, report.recall, report.f1, n_labels)
+    return scores
+
+
 def _stack(units: Sequence[Counts]) -> np.ndarray:
     return np.array([(c.tp, c.fp, c.fn) for c in units], dtype=np.int64).reshape(-1, 3)
 

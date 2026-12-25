@@ -119,12 +119,6 @@ def _as_mapping(name: str, value: Mapping | None) -> Mapping:
     return value
 
 
-def _warn_unknown(mapping: Mapping, known: set[str], where: str) -> None:
-    unknown = sorted(str(k) for k in mapping if k not in known)
-    if unknown:
-        logger.warning("Ignoring unknown %s keys: %s", where, ", ".join(unknown))
-
-
 def _number(name: str, value: Any, kind: type) -> int | float:
     if isinstance(value, bool):
         raise ValueError(f"{name} must be a number, got bool {value!r}")
@@ -178,8 +172,8 @@ def _at_least(name: str, value: Any, minimum: float, *, strict: bool = False) ->
 
 
 def parse_split_params(hp: Mapping | None) -> SplitParams:
+    """Reads the split keys it knows and skips the rest."""
     hp = _as_mapping("split params", hp)
-    _warn_unknown(hp, set(SplitParams.__dataclass_fields__), "split parameter")
     d = SplitParams()
     p = SplitParams(
         val_ratio=_field(hp, "val_ratio", d.val_ratio, float),
@@ -195,10 +189,10 @@ def parse_split_params(hp: Mapping | None) -> SplitParams:
 
 
 def parse_inference_params(params: Mapping | None) -> InferenceParams:
+    """Reads the inference keys it knows and skips the rest."""
     params = _as_mapping("inference params", params)
     aliases = {"confidence_threshold": ("score_thresh",), "nms_threshold": ("nms_thresh",)}
     fields = set(InferenceParams.__dataclass_fields__) - {"class_thresholds"}
-    _warn_unknown(params, fields | {a for v in aliases.values() for a in v}, "inference parameter")
     d = InferenceParams()
     numbers = sorted(fields - {"group_merge"})
     p = InferenceParams(
@@ -276,7 +270,6 @@ def _parse_crop_m(value: Any, default: tuple[float, float]) -> tuple[float, floa
 
 def _parse_augment(value: Mapping | None) -> AugmentParams:
     aug = _as_mapping("augment", value)
-    _warn_unknown(aug, set(AugmentParams.__dataclass_fields__), "augment parameter")
     d = AugmentParams()
     return AugmentParams(
         crop_m=_parse_crop_m(aug.get("crop_m"), d.crop_m),
@@ -339,8 +332,8 @@ _FLOAT_TRAIN_FIELDS = (
 
 
 def parse_train_params(hp: Mapping | None) -> TrainParams:
+    """Reads the training keys it knows, ``augment`` included, and skips the rest."""
     hp = _as_mapping("train params", hp)
-    _warn_unknown(hp, set(TrainParams.__dataclass_fields__) | {"lr", "freeze_backbone"}, "train parameter")
     d = TrainParams()
     numbers = {
         name: _field(hp, name, getattr(d, name), kind, ("lr",) if name == "learning_rate" else ())

@@ -123,3 +123,19 @@ def test_k2_into_k1_refused(tmp_path):
     torch.save(build_model(None, trainable_layers=0, num_classes=2).state_dict(), path)
     with pytest.raises(ValueError, match="2 classes.*1"):
         build_model(path, trainable_layers=0, num_classes=1)
+
+
+def test_build_model_from_bytes_matches_path(model3, tmp_path):
+    path = tmp_path / "w.pt"
+    torch.save(model3.state_dict(), path)
+    from_path = build_model(path, trainable_layers=0).state_dict()
+    from_bytes = build_model(path.read_bytes(), trainable_layers=0).state_dict()
+    for (k, a), (_, b) in zip(from_path.items(), from_bytes.items(), strict=True):
+        assert torch.equal(a, b), k
+
+
+def test_build_model_bytes_wrong_class_count_names_source(tmp_path):
+    path = tmp_path / "k2.pt"
+    torch.save(build_model(None, trainable_layers=0, num_classes=2).state_dict(), path)
+    with pytest.raises(ValueError, match="checkpoint bytes has 2 classes"):
+        build_model(path.read_bytes(), trainable_layers=0, num_classes=1)
