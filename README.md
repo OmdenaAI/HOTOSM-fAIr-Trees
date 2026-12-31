@@ -24,6 +24,16 @@ uv sync                          # serving core only
 uv sync --extra train --extra test   # everything, CPU torch wheels
 ```
 
+## Changes in 0.3.0
+
+- The exported ONNX file takes an RGB window in [0, 1] (`image`, from `preprocess.resize_window`) and returns
+  `boxes`, `scores` and `labels`: normalisation, padding, anchors, sigmoid, top 1,000 per class and level and
+  box decoding are in the graph. The confidence threshold, NMS and window merging stay outside.
+- A file exported by an earlier version is refused with an error: export it again from its checkpoint with
+  `python -m fair_trees.export best.pt model.onnx`, `thresholds.json` and `windows.json` beside `best.pt`.
+- A `RunFn` (`serve.ort_run_fn`, `train.torch_run_fn`) returns `(boxes, scores, labels)`;
+  `decode.select_detections` replaces `decode.decode_retinanet_output` and `decode.make_anchors` is gone.
+
 ## Changes in 0.2.1
 
 - `train.build_model` takes the checkpoint as bytes as well as a file path.
@@ -38,7 +48,8 @@ uv sync --extra train --extra test   # everything, CPU torch wheels
 
 The trained two-class model is on Hugging Face:
 [`OmarHelmy/retinanet-tree-groups`](https://huggingface.co/OmarHelmy/retinanet-tree-groups), tag `v0.2.0`, with
-`best.pt`, `model.onnx`, `thresholds.json`, `windows.json` and `config.json`. `experiments/DATA_SOURCES.md` lists their sha256 values.
+`best.pt`, `model.onnx`, `thresholds.json`, `windows.json` and `config.json`. That `model.onnx` needs
+fair_trees 0.2; for later versions export it again from `best.pt`. `experiments/DATA_SOURCES.md` lists their sha256 values.
 
 ## Licence
 
