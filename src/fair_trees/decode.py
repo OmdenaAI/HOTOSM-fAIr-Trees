@@ -1,10 +1,8 @@
-"""Numpy RetinaNet decoding: anchors, box decode, deterministic NMS.
+"""Numpy steps after the network: confidence filter, deterministic NMS, edge band and cross-window merging.
 
-Reproduces torchvision's AnchorGenerator and RetinaNet.postprocess_detections
-one class at a time, working in model-input pixels (no CRS).
+One class at a time, in model-input or mosaic pixels (no CRS).
 """
 
-import math
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
@@ -13,13 +11,7 @@ import numpy as np
 from fair_trees.params import GROUP_MERGE_RULES
 from fair_trees.preprocess import Window, WindowScale
 
-TOPK_CANDIDATES = 1000
 DETECTIONS_PER_IMG = 300
-ANCHOR_SIZES = tuple((s, int(s * 2 ** (1 / 3)), int(s * 2 ** (2 / 3))) for s in (32, 64, 128, 256, 512))
-ASPECT_RATIOS = (0.5, 1.0, 2.0)
-BBOX_XFORM_CLIP = math.log(1000 / 16)
-
-_FIRST_LEVEL_HALVINGS = 3  # P3 is the input halved three times
 
 
 @dataclass(frozen=True, eq=False)
@@ -32,36 +24,6 @@ class Detections:
     @classmethod
     def empty(cls) -> "Detections":
         return cls(np.zeros((0, 4), np.float32), np.zeros(0, np.float32))
-
-
-def _grid_size(n: int, halvings: int) -> int:
-    for _ in range(halvings):
-        n = (n - 1) // 2 + 1
-    return n
-
-
-def _cell_anchors(sizes: tuple[int, ...]) -> np.ndarray:
-    scales = np.array(sizes, np.float32)
-    h_ratios = np.sqrt(np.array(ASPECT_RATIOS, np.float32))
-    w_ratios = np.float32(1.0) / h_ratios
-    ws = (w_ratios[:, None] * scales[None, :]).reshape(-1)
-    hs = (h_ratios[:, None] * scales[None, :]).reshape(-1)
-    return np.round(np.stack([-ws, -hs, ws, hs], axis=1) / np.float32(2.0)).astype(np.float32)
-
-
-def make_anchors(input_h: int, input_w: int) -> list[np.ndarray]:
-    """Anchors (L, 4) float32 per level P3-P7, location-major and anchor-minor."""
-    levels = []
-    for i, sizes in enumerate(ANCHOR_SIZES):
-        gh = _grid_size(input_h, _FIRST_LEVEL_HALVINGS + i)
-        gw = _grid_size(input_w, _FIRST_LEVEL_HALVINGS + i)
-        sx = np.arange(gw, dtype=np.float32) * np.float32(input_w // gw)
-        sy = np.arange(gh, dtype=np.float32) * np.float32(input_h // gh)
-        shift_y, shift_x = np.meshgrid(sy, sx, indexing="ij")
-        shift_x, shift_y = shift_x.reshape(-1), shift_y.reshape(-1)
-        shifts = np.stack([shift_x, shift_y, shift_x, shift_y], axis=1)
-        levels.append((shifts[:, None, :] + _cell_anchors(sizes)[None]).reshape(-1, 4).astype(np.float32))
-    return levels
 
 
 def nms_xyxy(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float) -> np.ndarray:
@@ -87,84 +49,26 @@ def nms_xyxy(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float) -> np.
     return np.array(keep, np.int64)
 
 
-def _decode_boxes(reg: np.ndarray, anchors: np.ndarray) -> np.ndarray:
-    w = anchors[:, 2] - anchors[:, 0]
-    h = anchors[:, 3] - anchors[:, 1]
-    cx = anchors[:, 0] + np.float32(0.5) * w
-    cy = anchors[:, 1] + np.float32(0.5) * h
-    dx, dy = reg[:, 0], reg[:, 1]
-    dw = np.minimum(reg[:, 2], np.float32(BBOX_XFORM_CLIP))
-    dh = np.minimum(reg[:, 3], np.float32(BBOX_XFORM_CLIP))
-    pcx = dx * w + cx
-    pcy = dy * h + cy
-    pw = np.exp(dw) * w
-    ph = np.exp(dh) * h
-    half = np.float32(0.5)
-    return np.stack([pcx - half * pw, pcy - half * ph, pcx + half * pw, pcy + half * ph], axis=1).astype(
-        np.float32
-    )
-
-
-def _squeeze_batch(a: np.ndarray, last: int | None, name: str) -> np.ndarray:
-    """(A, last) from (1, A, last) or (A, last); `last` None accepts any width."""
-    a = np.asarray(a, np.float32)
-    if a.ndim == 3 and a.shape[0] == 1:
-        a = a[0]
-    if a.ndim != 2 or (last is not None and a.shape[1] != last):
-        want = "K" if last is None else last
-        raise ValueError(f"{name} must have shape (1, A, {want}) or (A, {want}), got {a.shape}")
-    return a
-
-
-def decode_retinanet_output(
-    cls_logits: np.ndarray,
-    bbox_regression: np.ndarray,
-    input_hw: tuple[int, int],
-    image_hw: tuple[int, int],
+def select_detections(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    labels: np.ndarray,
     confidence_threshold: float,
     nms_threshold: float,
     class_index: int = 0,
 ) -> Detections:
-    """Decode one class of raw RetinaNet outputs into clipped, NMS-filtered detections.
+    """One class's detections among one window's candidates: confidence filter, NMS and the box cap.
 
-    `cls_logits` holds one column per class; `input_hw` is the padded network input; `image_hw` the
-    resized, unpadded size boxes are clipped to.
+    `boxes` (N, 4), `scores` (N,) and `labels` (N,) are one image of the serving graph's outputs, where every
+    class of the model has candidates. NMS breaks score ties by candidate order.
     """
-    all_logits = _squeeze_batch(cls_logits, None, "cls_logits")
-    if not 0 <= class_index < all_logits.shape[1]:
-        raise ValueError(f"class_index {class_index} out of range for {all_logits.shape[1]} classes")
-    logits = all_logits[:, class_index]
-    reg = _squeeze_batch(bbox_regression, 4, "bbox_regression")
-    levels = make_anchors(*input_hw)
-    total = sum(len(a) for a in levels)
-    if len(logits) != total or len(reg) != total:
-        raise ValueError(
-            f"expected {total} anchors for input {tuple(input_hw)}, got {len(logits)} and {len(reg)}"
-        )
-
-    boxes_out, scores_out = [], []
-    start = 0
-    for anchors in levels:
-        stop = start + len(anchors)
-        with np.errstate(over="ignore"):
-            scores = (np.float32(1.0) / (np.float32(1.0) + np.exp(-logits[start:stop]))).astype(np.float32)
-        idx = np.flatnonzero(scores > confidence_threshold)
-        idx = idx[np.lexsort((idx, -scores[idx]))][:TOPK_CANDIDATES]
-        boxes_out.append(_decode_boxes(reg[start:stop][idx], anchors[idx]))
-        scores_out.append(scores[idx])
-        start = stop
-
-    boxes = np.concatenate(boxes_out)
-    scores = np.concatenate(scores_out)
-    if len(scores) == 0:
-        return Detections.empty()
-    image_h, image_w = image_hw
-    boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]], 0, image_w)
-    boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]], 0, image_h)
-    finite = np.isfinite(boxes).all(axis=1)
-    boxes, scores = boxes[finite], scores[finite]
+    num_classes = int(labels.max())
+    if not 0 <= class_index < num_classes:
+        raise ValueError(f"class_index {class_index} out of range for {num_classes} classes")
+    keep = (labels == class_index + 1) & (scores > confidence_threshold) & np.isfinite(boxes).all(axis=1)
+    boxes, scores = boxes[keep], scores[keep]
     keep = nms_xyxy(boxes, scores, nms_threshold)[:DETECTIONS_PER_IMG]
-    return Detections(boxes[keep].astype(np.float32), scores[keep].astype(np.float32))
+    return Detections(boxes[keep], scores[keep])
 
 
 def window_to_mosaic(dets: Detections, window: Window, scale: WindowScale) -> Detections:

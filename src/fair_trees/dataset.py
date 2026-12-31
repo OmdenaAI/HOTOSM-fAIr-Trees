@@ -272,6 +272,16 @@ def masked_crown_boxes(geojson: dict, transform_3857: Affine) -> np.ndarray:
     return _rings_to_boxes(masked_crown_rings(geojson), transform_3857)
 
 
+def label_points(geojson: dict, transform_3857: Affine) -> np.ndarray:
+    """One (x, y) point per labelled tree in the pixel frame of ``transform_3857``, float64 (N, 2): a tree
+    Point itself, with or without a ``diameter_crown`` (masked ones too), and the centre of the bounding box
+    of each polygon part."""
+    boxes = np.concatenate(
+        [labels_to_boxes(geojson, transform_3857), masked_crown_boxes(geojson, transform_3857)]
+    ).astype(np.float64)
+    return (boxes[:, :2] + boxes[:, 2:]) / 2
+
+
 def _project_geometry(geometry: dict) -> dict:
     def walk(coords):
         if isinstance(coords[0], int | float):
@@ -415,9 +425,9 @@ def load_fair_dataset(
     """Regions for a mapper's own chips: one per zoom and 8-connected tile component, each with
     ``ignore_path`` as its ignore file.
 
-    The regions label the classes the labels file holds a feature of (tree when it holds none). A fAIr
-    dataset has one geometry type, so tree points come without tree_groups and tree_group polygons
-    without trees: a class that was not mapped is unlabelled, not absent.
+    The regions label the classes the labels file holds a feature of (tree when it holds none): a dataset
+    can hold tree points, tree_group polygons or both, and a class that was not mapped is unlabelled, not
+    absent.
     """
     labels = load_geojson(labels_path)
     classes = tuple(name for k, name in enumerate(CLASSES) if label_rings(labels, k + 1)) or ("tree",)

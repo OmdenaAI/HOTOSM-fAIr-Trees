@@ -24,6 +24,24 @@ uv sync                          # serving core only
 uv sync --extra train --extra test   # everything, CPU torch wheels
 ```
 
+## Changes in 0.3.0
+
+- `train(keep_start=True)`, also through `fine_tune`, returns the start weights when no epoch scores above them on
+  the validation chips. `TrainResult` gains `best_epoch` (None when the start weights were kept) and `start_metrics`.
+- With `point_crowns=True`, only detections scoring at least 0.175 (it was 0.1) become ignore zones; the
+  `crown_ignore_score` argument of `fine_tune` sets the score. Weaker detections on no label are learned as background.
+- `evaluate_regions(point_labels=...)` also scores the tree boxes against the labelled tree points, one to one and with
+  nothing left out: `EvalReport.point_counts` gives the counts at any threshold from the same prediction pass.
+- `fine_tune(test_chips=...)` gives a held-out part per-tree crowns and ignore zones too, so that it can be scored on the
+  same kind of labels. Those chips are never trained on.
+- The exported ONNX file takes an RGB window in [0, 1] (`image`, from `preprocess.resize_window`) and returns
+  `boxes`, `scores` and `labels`: normalisation, padding, anchors, sigmoid, top 1,000 per class and level and
+  box decoding are in the graph. The confidence threshold, NMS and window merging stay outside.
+- A file exported by an earlier version is refused with an error: export it again from its checkpoint with
+  `python -m fair_trees.export best.pt model.onnx`, `thresholds.json` and `windows.json` beside `best.pt`.
+- A `RunFn` (`serve.ort_run_fn`, `train.torch_run_fn`) returns `(boxes, scores, labels)`;
+  `decode.select_detections` replaces `decode.decode_retinanet_output` and `decode.make_anchors` is gone.
+
 ## Changes in 0.2.1
 
 - `train.build_model` takes the checkpoint as bytes as well as a file path.
@@ -37,8 +55,10 @@ uv sync --extra train --extra test   # everything, CPU torch wheels
 ## Weights
 
 The trained two-class model is on Hugging Face:
-[`OmarHelmy/retinanet-tree-groups`](https://huggingface.co/OmarHelmy/retinanet-tree-groups), tag `v0.2.0`, with
-`best.pt`, `model.onnx`, `thresholds.json`, `windows.json` and `config.json`. `experiments/DATA_SOURCES.md` lists their sha256 values.
+[`OmarHelmy/retinanet-tree-groups`](https://huggingface.co/OmarHelmy/retinanet-tree-groups), tag `v0.3.0`, with
+`best.pt`, `model.onnx`, `thresholds.json`, `windows.json` and `config.json`. The weights are those of tag `v0.2.0`; only
+`model.onnx` was exported again, and it needs fair_trees 0.3 or later. `experiments/DATA_SOURCES.md` lists the sha256
+values.
 
 ## Licence
 
@@ -79,18 +99,19 @@ Calling `fine_tune` again on the same `out_dir` resumes an interrupted run, or r
 
 Mappers usually give OSM tree points with no `diameter_crown`. By default each such point is a 4 m square and
 any tree without a point is learned as background. With `fine_tune(..., point_crowns=True)` the start model
-first detects trees over each train and val region, on the same `device` as training, with the windows of
-`val_params` and the library's other inference defaults, decoding down to a score of 0.1. Each point then
-takes the detection box that covers it (score at least 0.2, one detection per point, 3 to 9 m). A point
-without one gets a square of the area's median detected crown, which falls back to 4 m below 30 matches.
-Detections scoring at least 0.1 that overlap no label become ignore zones. They are not learned as
-background. The sized labels, the ignore zones and the counts are written to `out_dir/point_crowns/`, and
-`result.point_crowns` points there; a resumed run reuses them when the data, start weights and windows are
-the same. This turns on only when some tree points lack a usable diameter and the file labels them rather
-than masks them, i.e. when fewer than half of its tree points have a diameter. In Nungwi, a fine-tune on
-these crowns gained +0.215 point F1 over the start model (unmapped crowns masked), level on point score with
-a fine-tune on crown boxes drawn by an agentic annotation tool; in Kakuma, whose crowns vary more in size, it
-gained +0.07.
+first detects trees over each train, val and test (`test_chips`) region, on the same `device` as training,
+with the windows of `val_params` and the library's other inference defaults, decoding down to a score of
+0.175. Each point then takes the detection box that covers it (score at least 0.2, one detection per point, 3
+to 9 m). A point without one gets a square of the area's median detected crown, which falls back to 4 m below
+30 matches. Detections scoring at least 0.175 (`crown_ignore_score`) that overlap no label become ignore
+zones. They are not learned as background; weaker ones are, so that a spot the start model does not show
+cannot turn into a new visible box. The sized labels, the ignore zones and the counts are written to
+`out_dir/point_crowns/`, and `result.point_crowns` points there; a resumed run reuses them when the data,
+start weights and windows are the same. This turns on only when some tree points lack a usable diameter and
+the file labels them rather than masks them, i.e. when fewer than half of its tree points have a diameter.
+With ignore zones from a score of 0.1, a fine-tune in Nungwi on these crowns gained +0.215 point F1 over the
+start model (unmapped crowns masked), level on point score with a fine-tune on crown boxes drawn by an agentic
+annotation tool; in Kakuma, whose crowns vary more in size, it gained +0.07.
 
 ## Integration tests
 

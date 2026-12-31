@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fair-trees"
-version = "0.2.1"
+version = "0.3.0"
 description = "Tree and tree-group detection (RetinaNet) for HOT fAIr: preprocessing, decoding, serving, training, evaluation and ONNX export."
 readme = "README.md"
 license = "MIT"
@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# torchvision is pinned exactly: train.build_model uses the private _resnet_fpn_extractor.
+# torchvision is pinned exactly: train.build_model and graph.ServingGraph use private torchvision helpers.
 train = [
     "torch==2.11.0",
     "torchvision==0.26.0",

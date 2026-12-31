@@ -10,6 +10,7 @@ from fair_trees.dataset import load_fair_dataset, load_regions  # noqa: E402
 from fair_trees.decode import Detections  # noqa: E402
 from fair_trees.evaluate import (  # noqa: E402
     ClassScore,
+    Counts,
     class_scores,
     evaluate_regions,
     evaluate_units,
@@ -155,3 +156,64 @@ def test_end_to_end_no_fn_for_masked_tree(write_region, monkeypatch):
     monkeypatch.setattr(evaluate, "predict_mosaic_classes", lambda *_: [perfect])
     [row] = evaluate_units(None, [u], PARAMS).units  # the detection inside the group is ignored too
     assert (row["tp"], row["fp"], row["fn"]) == (1, 0, 0)
+
+
+def _labels(path, geo, trees, groups=(), masked=()):
+    """Tree polygons, tree_group polygons and tree points without a size."""
+    features = geo.feature_collection([geo.box_polygon(b) for b in trees], label=1)["features"]
+    features += geo.feature_collection([geo.box_polygon(b) for b in groups], label=2)["features"]
+    features += [geo.point_feature(p, tags={"natural": "tree"}, label=1) for p in masked]
+    path.write_text(json.dumps({"type": "FeatureCollection", "features": features}))
+    return path
+
+
+def test_point_score_leaves_nothing_out(write_region, monkeypatch, geo, tmp_path):
+    # detections: a labelled tree, a spot in an ignore polygon, a spot in a group, a tree inside the group
+    boxes = [(10, 10, 20, 20), (60, 60, 70, 70), (115, 115, 120, 120), (130, 130, 140, 140)]
+    trees = [boxes[0], boxes[3], (200, 200, 210, 210)]
+    d = write_region(
+        "r", boxes_px=trees, groups_px=[(110, 110, 150, 150)], ignore_px=[(55, 55, 75, 75)], classes=CLASSES
+    )
+    calls = []
+    dets = Detections(np.array(boxes, np.float32), np.array([0.9, 0.8, 0.7, 0.3], np.float32))
+    monkeypatch.setattr(evaluate, "predict_mosaic_classes", lambda *_: calls.append(1) or [dets])
+    points = _labels(tmp_path / "points.geojson", geo, trees, groups=[(110, 110, 150, 150)])
+    report = evaluate_regions(None, load_regions(d.parent), PARAMS, point_labels=points)
+    assert len(calls) == 1  # one pass gives both scores
+    assert report.unit_counts() == [Counts(1, 0, 1)]
+    assert report.point_counts() == [Counts(1, 2, 2)]
+    assert report.point_counts(0.2) == [Counts(2, 2, 1)]
+    plain = evaluate_regions(None, load_regions(d.parent), PARAMS)
+    assert plain.point_counts() == [] and plain.unit_counts() == report.unit_counts()
+
+
+def test_point_score_counts_masked_points(write_oam_chip, tmp_path, geo, fake_session):
+    sized = {"natural": "tree", "diameter_crown": "6"}
+    features = [
+        geo.point_feature((50, 50), tags=sized, label=1),
+        geo.point_feature((200, 50), tags=sized, label=1),
+        geo.point_feature((128, 128), tags={"natural": "tree"}, label=1),  # masked in the box score
+        geo.point_feature((900, 50), tags=sized, label=1),  # off the chip
+    ]
+    labels = tmp_path / "labels.geojson"
+    labels.write_text(json.dumps({"type": "FeatureCollection", "features": features}))
+    regions = load_fair_dataset([write_oam_chip(2**19, 2**19)], labels, split="val")
+    run = ort_run_fn(fake_session({CENTRE_ANCHOR_800: 5.0}))
+    report = evaluate_regions(run, regions, PARAMS, point_labels=labels)
+    assert report.unit_counts() == [Counts(0, 0, 2)] and report.point_counts() == [Counts(1, 0, 2)]
+
+
+def test_points_on_no_data_are_not_labels(write_region, geo, tmp_path):
+    alpha = np.full((256, 256), 255, np.uint8)
+    alpha[:, 128:] = 0
+    d = write_region("r", alpha=alpha)
+    labels = _labels(tmp_path / "points.geojson", geo, [(10, 10, 20, 20), (190, 10, 200, 20)])
+    [u] = region_units(load_regions(d.parent), point_labels=labels)
+    np.testing.assert_allclose(u.points, [[15, 15]], atol=1e-3)
+
+
+def test_point_labels_are_for_trees_only(write_region, geo, tmp_path):
+    d = write_region("r", groups_px=[(110, 110, 150, 150)], classes=CLASSES)
+    labels = _labels(tmp_path / "points.geojson", geo, [])
+    with pytest.raises(ValueError, match="trees only"):
+        region_units(load_regions(d.parent), label=2, point_labels=labels)

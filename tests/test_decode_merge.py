@@ -1,16 +1,16 @@
 import numpy as np
+from reference_decoder import graph_outputs, make_anchors
 
 from fair_trees.decode import (
     Detections,
     concat_detections,
     cut_boxes,
-    decode_retinanet_output,
     drop_edge_boxes,
     filter_score,
     interior_sides,
-    make_anchors,
     merge_group_detections,
     merge_window_detections,
+    select_detections,
     window_to_mosaic,
 )
 from fair_trees.preprocess import Window, WindowScale
@@ -103,7 +103,7 @@ def _outputs(input_hw, planted):
     cls = np.full((1, n, 1), -10.0, np.float32)
     for i, v in planted.items():
         cls[0, i, 0] = v
-    return cls, np.zeros((1, n, 4), np.float32)
+    return [a[0] for a in graph_outputs(cls, np.zeros((1, n, 4), np.float32), input_hw)]
 
 
 def test_sweep_equivalence_at_cap_boundary_with_ties():
@@ -112,11 +112,11 @@ def test_sweep_equivalence_at_cap_boundary_with_ties():
     for i in range(295, 306):  # equal scores straddling the 300 cap
         r, c = locs[i]
         logits[(r * 100 + c) * 9 + 3] = 1.0
-    cls, reg = _outputs((800, 800), logits)
-    low = decode_retinanet_output(cls, reg, (800, 800), (800, 800), 0.01, 0.05)
+    candidates = _outputs((800, 800), logits)
+    low = select_detections(*candidates, 0.01, 0.05)
     assert len(low.scores) == 300
     for t in (0.05, float(1 / (1 + np.exp(-0.99))), 0.9):
-        high = decode_retinanet_output(cls, reg, (800, 800), (800, 800), t, 0.05)
+        high = select_detections(*candidates, t, 0.05)
         assert _as_set(filter_score(low, t)) == _as_set(high)
 
 
@@ -126,18 +126,16 @@ def test_sweep_equivalence_on_merged_output():
     windows = [Window(0, 0, 256, 256), Window(134, 0, 256, 256)]
     xs, ys, active = [0, 134], [0], {(0, 0), (134, 0)}
     scale = WindowScale(800, 800, 3.125, 3.125)
-    outs = [
-        (
-            rng.normal(-3.0, 1.5, (1, n, 1)).astype(np.float32),
-            rng.normal(0, 0.2, (1, n, 4)).astype(np.float32),
-        )
-        for _ in windows
-    ]
+    outs = []
+    for _ in windows:
+        cls = rng.normal(-3.0, 1.5, (1, n, 1)).astype(np.float32)
+        reg = rng.normal(0, 0.2, (1, n, 4)).astype(np.float32)
+        outs.append([a[0] for a in graph_outputs(cls, reg, hw)])
 
     def pipeline(t):
         parts = []
-        for w, (cls, reg) in zip(windows, outs, strict=True):
-            d = window_to_mosaic(decode_retinanet_output(cls, reg, hw, hw, t, 0.05), w, scale)
+        for w, candidates in zip(windows, outs, strict=True):
+            d = window_to_mosaic(select_detections(*candidates, t, 0.05), w, scale)
             parts.append(drop_edge_boxes(d, w, interior_sides(w, active, xs, ys), 0.05))
         return merge_window_detections(concat_detections(parts), 0.15)
 

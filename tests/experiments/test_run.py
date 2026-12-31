@@ -31,7 +31,7 @@ def _plot(root, name, boxes):
     (root / "annotations").mkdir(parents=True, exist_ok=True)
     tif = root / "evaluation" / "RGB" / f"{name}.tif"
     with rasterio.open(tif, "w", driver="GTiff", width=400, height=400, count=3, dtype="uint8") as dst:
-        dst.write(np.full((3, 400, 400), 120, np.uint8))
+        dst.write(np.random.default_rng(0).integers(0, 256, (3, 400, 400), dtype=np.uint8))
     objs = "".join(
         f"<object><bndbox><xmin>{a}</xmin><ymin>{b}</ymin><xmax>{c}</xmax><ymax>{d}</ymax></bndbox></object>"
         for a, b, c, d in boxes
@@ -336,15 +336,21 @@ def test_evaluate_adds_merged_baseline_for_k1(monkeypatch, setup, write_region, 
     assert "val_group" not in out["parts"]
 
 
+def _save_model(path, num_classes=1):
+    from fair_trees.train import build_model
+
+    torch.manual_seed(0)
+    model = build_model(None, trainable_layers=0, num_classes=num_classes)
+    # the default head gives nearly equal scores, which leave no boxes to compare
+    torch.nn.init.normal_(model.head.classification_head.cls_logits.weight, std=0.05)
+    torch.save(model.state_dict(), path)
+
+
 def test_export_k2_checkpoint(setup):
     pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
-    from fair_trees.train import build_model
-
     data, drive, _, bench = setup
-    torch.manual_seed(0)
-    model = build_model(None, trainable_layers=0, num_classes=2)
-    torch.save(model.state_dict(), drive / "runs" / "r1" / "best.pt")
+    _save_model(drive / "runs" / "r1" / "best.pt", num_classes=2)
     assert run.export("r1", bench, drive_root=drive, data_root=data)["pass"] is True
 
 
@@ -537,13 +543,11 @@ def test_evaluate_refuses_changed_benchmark_units(monkeypatch, setup, fake_sessi
 def test_export_writes_onnx_and_passes_parity(setup):
     pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
-    from fair_trees.train import build_model
-
     data, drive, _, bench = setup
-    torch.manual_seed(0)
-    torch.save(build_model(None, trainable_layers=0).state_dict(), drive / "runs" / "r1" / "best.pt")
+    _save_model(drive / "runs" / "r1" / "best.pt")
     result = run.export("r1", bench, drive_root=drive, data_root=data)
-    assert result["pass"] is True and result["max_abs_diff"] <= 2e-3
+    assert result["pass"] is True and result["max_score_diff"] <= 1e-4
+    assert result["max_box_diff_px"] <= 0.05 and result["boxes_compared"] > 0
     assert (drive / "runs" / "r1" / "model.onnx").stat().st_size > 1_000_000
     assert json.loads((drive / "runs" / "r1" / "export.json").read_text()) == result
 

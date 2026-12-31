@@ -171,9 +171,9 @@ def test_window_outputs_are_decoded_as_they_come(write_oam_chip, fake_session):
     def tracking_run(batch):
         nonlocal most_alive
         most_alive = max(most_alive, sum(r() is not None for r in outputs))
-        cls, reg = run(batch)
-        outputs.append(weakref.ref(cls))
-        return cls, reg
+        boxes, scores, labels = run(batch)
+        outputs.append(weakref.ref(boxes))
+        return boxes, scores, labels
 
     predict_mosaic_classes(tracking_run, m, InferenceParams())
     assert len(outputs) > 4 and most_alive <= 1

@@ -13,11 +13,11 @@ from fair_trees.decode import (
     centres_inside,
     concat_detections,
     cut_boxes,
-    decode_retinanet_output,
     drop_edge_boxes,
     interior_sides,
     merge_group_detections,
     merge_window_detections,
+    select_detections,
     window_to_mosaic,
 )
 from fair_trees.georef import mosaic_px_to_4326_rings
@@ -40,7 +40,7 @@ from fair_trees.preprocess import (
     WindowScale,
     is_blank,
     mosaic_chips,
-    preprocess_window,
+    resize_window,
     window_count,
     window_grid,
 )
@@ -53,28 +53,33 @@ MAX_WINDOW_FACTOR = 16  # a request may cost at most this many times the default
 WARN_GSD_M = 0.62
 MAX_GSD_M = 2.0  # a 5 m crown is under 3 px: too coarse to find crowns (z16 and coarser)
 
-RunFn = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]]
+# a resize_window batch -> the serving graph's (boxes, scores, labels), see graph.ServingGraph
+RunFn = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]
 
 
 def ort_run_fn(session) -> RunFn:
-    """Wrap an onnxruntime InferenceSession as a ``batch -> (cls_logits, bbox_regression)`` function."""
+    """Wrap an onnxruntime InferenceSession as a ``batch -> (boxes, scores, labels)`` function."""
+    if "cls_logits" in {o.name for o in session.get_outputs()}:
+        raise ValueError(
+            "this ONNX file was exported by fair_trees before 0.3.0; export it again from its checkpoint"
+        )
     name = session.get_inputs()[0].name
 
-    def run(batch: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        cls, reg = session.run(list(OUTPUT_NAMES), {name: batch})[:2]
-        return cls, reg
+    def run(batch: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        boxes, scores, labels = session.run(list(OUTPUT_NAMES), {name: batch})
+        return boxes, scores, labels
 
     return run
 
 
 class _WindowRun(NamedTuple):
-    """One window's raw network outputs and where they sit in the mosaic."""
+    """One window's candidates from the network and where they sit in the mosaic."""
 
     window: Window
     interior: set[str]
-    cls: np.ndarray
-    reg: np.ndarray
-    input_hw: tuple[int, int]
+    boxes: np.ndarray
+    scores: np.ndarray
+    labels: np.ndarray
     scale: WindowScale
 
 
@@ -92,17 +97,16 @@ def _run_windows(
     active = [w for w in windows if not is_blank(mosaic, w, params.min_valid_fraction)]
     active_xy = {(w.x, w.y) for w in active}
     for w in active:
-        batch, scale = preprocess_window(mosaic.rgb[w.y : w.y + w.height, w.x : w.x + w.width])
-        cls, reg = run_fn(batch)
-        yield _WindowRun(w, interior_sides(w, active_xy, xs, ys), cls, reg, batch.shape[2:], scale)
+        batch, scale = resize_window(mosaic.rgb[w.y : w.y + w.height, w.x : w.x + w.width])
+        boxes, scores, labels = run_fn(batch)
+        yield _WindowRun(w, interior_sides(w, active_xy, xs, ys), boxes[0], scores[0], labels[0], scale)
 
 
 def _decode(run: _WindowRun, params: InferenceParams, class_index: int) -> Detections:
-    d = decode_retinanet_output(
-        run.cls,
-        run.reg,
-        run.input_hw,
-        (run.scale.resized_height, run.scale.resized_width),
+    d = select_detections(
+        run.boxes,
+        run.scores,
+        run.labels,
         params.threshold(class_index),
         params.nms_threshold,
         class_index,
@@ -129,7 +133,7 @@ def predict_mosaic_classes(
     def sweep(window_m: float, decode_classes) -> None:
         nonlocal seen_k
         for run in _run_windows(run_fn, mosaic, params, window_m):
-            seen_k = run.cls.shape[-1]
+            seen_k = int(run.labels.max())
             for c in decode_classes(seen_k):
                 d = _decode(run, params, c)
                 if c == 0:

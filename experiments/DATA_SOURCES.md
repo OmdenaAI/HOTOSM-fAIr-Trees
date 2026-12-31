@@ -226,7 +226,7 @@ column says CC-BY on every `restor/tcd` row.
 
 | Item | URL | Revision | Licence |
 | --- | --- | --- | --- |
-| `hot-groups-crop80` (final Trees model: 2 classes, tree and tree_group) | https://huggingface.co/OmarHelmy/retinanet-tree-groups | tag `v0.2.0` = commit `96b3dbb94138a4d4ceac246b0aa876522d7d78e3`; earlier tag `v0.1.0` = commit `2f06b8ec90e1591850055f817cf9304131f66c67` per the Hugging Face refs API; the v0.1.0 release commit of 2026-11-10 is `efd0badad62846bb063c558003f33e780da602be`, so the tag was moved after release | CC-BY-NC-4.0 |
+| `hot-groups-crop80` (final Trees model: 2 classes, tree and tree_group) | https://huggingface.co/OmarHelmy/retinanet-tree-groups | tag `v0.3.0` = commit `d59346f85723b4399999bbf79051b0d697f7c909`; earlier tag `v0.2.0` = commit `96b3dbb94138a4d4ceac246b0aa876522d7d78e3`; earlier tag `v0.1.0` = commit `2f06b8ec90e1591850055f817cf9304131f66c67` per the Hugging Face refs API; the v0.1.0 release commit of 2026-11-10 is `efd0badad62846bb063c558003f33e780da602be`, so the tag was moved after release | CC-BY-NC-4.0 |
 
 - The non-commercial term comes from the joint base: 212 of its 3,338 OAM-TCD train tiles are `restor/tcd-nc`
   (CC-BY-NC-4.0). HOT labels are (c) OpenStreetMap contributors, ODbL-1.0.
@@ -235,7 +235,14 @@ column says CC-BY on every `restor/tcd` row.
   `hot-relabeled` source.
 - `v0.1.0` froze thresholds tree 0.2 / tree_group 0.15 (picked on HOT val in training), windows 60 m / 120 m, group
   merge rule `drop_edge`, and was trained on the `hot` source.
-- `best.pt` and `model.onnx` differ between the tags; `windows.json` is identical.
+- `best.pt` and `model.onnx` differ between `v0.1.0` and `v0.2.0`; `windows.json` is identical.
+- `v0.3.0` changes only `model.onnx`: `best.pt` of `v0.2.0` exported by fair_trees 0.3.0, with box decoding in the graph.
+
+`v0.3.0` (the other files are those of `v0.2.0`):
+
+| File | sha256 |
+| --- | --- |
+| `model.onnx` | `bc7d052d1562f47a6ddb74543c98c3e4085353e86ffa8fe697b14be3d20cb683` |
 
 `v0.2.0` (read from the Hugging Face tree API for the LFS files, and by hashing the downloaded small files):
 
