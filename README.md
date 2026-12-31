@@ -34,6 +34,13 @@ uv sync --extra train --extra test   # everything, CPU torch wheels
   nothing left out: `EvalReport.point_counts` gives the counts at any threshold from the same prediction pass.
 - `fine_tune(test_chips=...)` gives a held-out part per-tree crowns and ignore zones too, so that it can be scored on the
   same kind of labels. Those chips are never trained on.
+- The exported ONNX file takes an RGB window in [0, 1] (`image`, from `preprocess.resize_window`) and returns
+  `boxes`, `scores` and `labels`: normalisation, padding, anchors, sigmoid, top 1,000 per class and level and
+  box decoding are in the graph. The confidence threshold, NMS and window merging stay outside.
+- A file exported by an earlier version is refused with an error: export it again from its checkpoint with
+  `python -m fair_trees.export best.pt model.onnx`, `thresholds.json` and `windows.json` beside `best.pt`.
+- A `RunFn` (`serve.ort_run_fn`, `train.torch_run_fn`) returns `(boxes, scores, labels)`;
+  `decode.select_detections` replaces `decode.decode_retinanet_output` and `decode.make_anchors` is gone.
 
 ## Changes in 0.2.1
 
@@ -48,8 +55,10 @@ uv sync --extra train --extra test   # everything, CPU torch wheels
 ## Weights
 
 The trained two-class model is on Hugging Face:
-[`OmarHelmy/retinanet-tree-groups`](https://huggingface.co/OmarHelmy/retinanet-tree-groups), tag `v0.2.0`, with
-`best.pt`, `model.onnx`, `thresholds.json`, `windows.json` and `config.json`. `experiments/DATA_SOURCES.md` lists their sha256 values.
+[`OmarHelmy/retinanet-tree-groups`](https://huggingface.co/OmarHelmy/retinanet-tree-groups), tag `v0.3.0`, with
+`best.pt`, `model.onnx`, `thresholds.json`, `windows.json` and `config.json`. The weights are those of tag `v0.2.0`; only
+`model.onnx` was exported again, and it needs fair_trees 0.3 or later. `experiments/DATA_SOURCES.md` lists the sha256
+values.
 
 ## Licence
 

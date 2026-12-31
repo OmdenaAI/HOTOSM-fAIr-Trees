@@ -3,8 +3,9 @@ import pytest
 
 pytest.importorskip("scipy")
 
+from reference_decoder import graph_outputs, make_anchors, padded_hw  # noqa: E402
+
 from experiments.overlap_check import check_units, report_lines  # noqa: E402
-from fair_trees.decode import make_anchors  # noqa: E402
 from fair_trees.evaluate import EvalUnit, evaluate_units  # noqa: E402
 from fair_trees.params import InferenceParams  # noqa: E402
 from fair_trees.preprocess import array_mosaic  # noqa: E402
@@ -93,12 +94,12 @@ def test_a_faint_cut_group_box_joins_only_at_the_thresholds_it_passes():
     calls = []
 
     def run(batch):
-        n = sum(len(a) for a in make_anchors(batch.shape[2], batch.shape[3]))
+        n = sum(len(a) for a in make_anchors(*padded_hw(*batch.shape[2:])))
         cls = np.full((1, n, 2), -10.0, np.float32)
         anchor, logit = planted[len(calls)]
         cls[0, anchor, 1] = logit
         calls.append(batch.shape)
-        return cls, np.zeros((1, n, 4), np.float32)
+        return graph_outputs(cls, np.zeros((1, n, 4), np.float32), batch.shape[2:])
 
     out = check_units(
         run, [_unit(256, 384, [BOX])], PARAMS, 1, overlaps=(0.5,), bands=(0.05,), thresholds=(0.2, 0.25)

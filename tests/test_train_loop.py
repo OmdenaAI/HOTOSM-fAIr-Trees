@@ -589,6 +589,7 @@ def _stub_reports(monkeypatch, by_source):
         )
 
     monkeypatch.setattr(T, "evaluate_units", fake_evaluate_units)
+    monkeypatch.setattr(T, "torch_run_fn", lambda model, device: None)
     return calls
 
 

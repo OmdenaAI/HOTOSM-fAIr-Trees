@@ -9,8 +9,10 @@ import pytest
 import rasterio
 from pyproj import Transformer
 from rasterio.transform import from_bounds
+from reference_decoder import graph_outputs, make_anchors, padded_hw
 
 from fair_trees.georef import ORIGIN_SHIFT, tile_bounds_3857
+from fair_trees.params import INPUT_NAME, OUTPUT_NAMES
 
 EQ_TILE = (2**19, 2**19, 20)  # z20 tile whose north edge is the equator and west edge is lon 0
 
@@ -96,21 +98,22 @@ class FakeSession:
         self.calls = []
 
     def get_inputs(self):
-        return [SimpleNamespace(name="images")]
+        return [SimpleNamespace(name=INPUT_NAME)]
+
+    def get_outputs(self):
+        return [SimpleNamespace(name=name) for name in OUTPUT_NAMES]
 
     def get_modelmeta(self):
         return SimpleNamespace(custom_metadata_map=self.metadata)
 
     def run(self, output_names, feeds):
-        from fair_trees.decode import make_anchors
-
-        batch = feeds["images"]
+        batch = feeds[INPUT_NAME]
         self.calls.append(tuple(batch.shape))
-        n = sum(len(a) for a in make_anchors(batch.shape[2], batch.shape[3]))
+        n = sum(len(a) for a in make_anchors(*padded_hw(*batch.shape[2:])))
         cls = np.full((1, n, self.num_classes), -10.0, np.float32)
         for (idx, k), logit in self.planted.items():
             cls[0, idx, k] = logit
-        return [cls, np.zeros((1, n, 4), np.float32)]
+        return list(graph_outputs(cls, np.zeros((1, n, 4), np.float32), batch.shape[2:]))
 
 
 @pytest.fixture

@@ -6,9 +6,9 @@ import pytest
 pytestmark = pytest.mark.integration
 torch = pytest.importorskip("torch")
 
+from reference_decoder import decode_retinanet_output, make_anchors  # noqa: E402
 from torchvision.models.detection.image_list import ImageList  # noqa: E402
 
-from fair_trees.decode import decode_retinanet_output, make_anchors  # noqa: E402
 from fair_trees.preprocess import preprocess_window  # noqa: E402
 
 
