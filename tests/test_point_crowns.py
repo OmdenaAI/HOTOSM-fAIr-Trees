@@ -40,7 +40,8 @@ def test_area_median_clamps():
 
 
 def test_area_median_falls_back_below_min_matches():
-    assert pc.area_median_m(np.full(29, 6.0)) == (4.0, True)
+    assert pc.area_median_m(np.full(9, 6.0)) == (4.0, True)
+    assert pc.area_median_m(np.full(10, 6.0)) == (6.0, False)
 
 
 def test_crown_boxes_keep_matched_boxes_in_range():
@@ -145,7 +146,7 @@ def test_size_point_labels_pertree_box_in_range():
     )
     w, s, e, n = det[0]
     assert sized["features"][0]["geometry"]["coordinates"] == [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
-    # the 12 m detection is outside 3-9 m: its point gets the median square (the fallback, below 30 matches)
+    # the 12 m detection is outside 3-9 m: its point gets the median square (the fallback, below 10 matches)
     np.testing.assert_allclose(
         _utm_bounds(sized["features"][1]), [X0 + 98, Y0 - 2, X0 + 102, Y0 + 2], atol=0.01
     )
