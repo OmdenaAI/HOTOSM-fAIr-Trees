@@ -30,7 +30,6 @@ uv sync --extra train --extra test   # everything, CPU torch wheels
   the validation chips. `TrainResult` gains `best_epoch` (None when the start weights were kept) and `start_metrics`.
 - With `point_crowns=True`, only detections scoring at least 0.175 (it was 0.1) become ignore zones; the
   `crown_ignore_score` argument of `fine_tune` sets the score. Weaker detections on no label are learned as background.
-
 - `evaluate_regions(point_labels=...)` also scores the tree boxes against the labelled tree points, one to one and with
   nothing left out: `EvalReport.point_counts` gives the counts at any threshold from the same prediction pass.
 - `fine_tune(test_chips=...)` gives a held-out part per-tree crowns and ignore zones too, so that it can be scored on the
