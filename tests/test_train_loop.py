@@ -739,3 +739,146 @@ def test_metrics_csv_mixed_rows(tmp_path):
         "",
         "0.2",
     ]
+
+
+class StartScript(Script):
+    """Scripted val F1 (and AP) for the start weights, scored as epoch -1, and then for each epoch."""
+
+    def __init__(self, start, f1s, aps=None, **kw):
+        super().__init__(f1s, **kw)
+        self.start, self.aps, self.scored = start, aps or [0.9] * (len(f1s) + 1), []
+
+    def validate(self, model, device, units, params, epoch):
+        self.scored.append(epoch)
+        f1 = self.start if epoch < 0 else self.f1s[epoch]
+        return {
+            "f1_max": f1,
+            "conf_at_max": 0.3,
+            "ap40": self.aps[epoch + 1],
+            "aoi_f1": f1,
+            "seconds": 0.01,
+            "threshold_tree": 0.1 + 0.025 * (epoch + 1),
+        }
+
+    def forward_loss(self, model, images, image_sizes, targets):
+        """A loss with a gradient, so every epoch's weights differ."""
+        super().forward_loss(model, images, image_sizes, targets)
+        w = model.head.classification_head.cls_logits.weight
+        return {"classification": (w * w).sum(), "bbox_regression": (w * 0).sum()}
+
+
+def _same_weights(a, b):
+    a, b = (torch.load(p, weights_only=True) for p in (a, b))
+    return a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+
+
+@pytest.mark.parametrize(
+    ("start", "f1s", "aps", "kept"),
+    [
+        (0.1, [0.2, 0.3, 0.25], None, 1),
+        (0.4, [0.2, 0.3, 0.25], None, None),
+        (0.3, [0.2, 0.3, 0.25], None, None),  # a tie keeps the start weights
+        (0.3, [0.2, 0.3, 0.25], [0.1, 0.5, 0.9, 0.9], None),  # also when the epoch has the higher AP
+        (0.302, [0.300, 0.304, 0.1], [0.5, 0.5, 0.4, 0.4], 1),  # above it, within min_delta of epoch 0
+        (0.0, [0.0, 0.0, 0.0], [0.0] * 4, None),
+    ],
+)
+def test_keep_start_returns_the_start_weights_unless_an_epoch_beats_them(
+    monkeypatch, regions, weights, tmp_path, start, f1s, aps, kept
+):
+    script, seen = StartScript(start, f1s, aps), []
+    cfg, out = dataclasses.replace(CFG, patience=3), tmp_path / "run"
+    res = _run(
+        monkeypatch,
+        script,
+        regions,
+        weights,
+        out,
+        cfg=cfg,
+        keep_start=True,
+        on_epoch_end=lambda m, e: seen.append(e),
+    )
+    assert script.scored == [-1, 0, 1, 2] and seen == [0, 1, 2]
+    assert res.best_epoch == kept
+    assert _same_weights(res.best_checkpoint, weights) is (kept is None)
+    assert res.start_metrics["val/f1_max"] == start
+    assert res.best_metrics["val/f1_max"] == (start if kept is None else f1s[kept])
+    # the thresholds file describes the weights in best.pt
+    want = {"tree": pytest.approx(0.1 + 0.025 * (0 if kept is None else kept + 1))}
+    assert json.loads((out / "thresholds.json").read_text()) == want == res.thresholds
+    assert [h["epoch"] for h in res.history] == [0, 1, 2]
+    # a finished run gives the same answer without scoring again
+    again = _run(monkeypatch, script, regions, weights, out, cfg=cfg, keep_start=True)
+    assert (again.best_epoch, again.start_metrics) == (kept, res.start_metrics)
+    assert len(script.scored) == 4
+
+
+def test_keep_start_changes_neither_training_nor_early_stopping(monkeypatch, regions, weights, tmp_path):
+    f1s = [0.2, 0.3, 0.35]
+    ref = _run(monkeypatch, StartScript(0.9, f1s), regions, weights, tmp_path / "ref")
+    res = _run(monkeypatch, StartScript(0.9, f1s), regions, weights, tmp_path / "res", keep_start=True)
+    assert _view(res.history) == _view(ref.history)
+    a, b = (torch.load(r.last_checkpoint, weights_only=True)["model"] for r in (ref, res))
+    assert all(torch.equal(a[k], b[k]) for k in a)
+    assert (ref.best_epoch, ref.start_metrics) == (2, {}) and res.best_epoch is None
+
+
+def test_keep_start_survives_a_resume(monkeypatch, regions, weights, tmp_path):
+    f1s, out = [0.2, 0.3, 0.35], tmp_path / "run"
+    with pytest.raises(KeyboardInterrupt):
+        _run(monkeypatch, StartScript(0.4, f1s, kill_at=5), regions, weights, out, keep_start=True)
+    script = StartScript(0.0, f1s)
+    res = _run(monkeypatch, script, regions, weights, out, keep_start=True)
+    assert -1 not in script.scored and res.start_metrics["val/f1_max"] == 0.4
+    assert res.best_epoch is None and _same_weights(res.best_checkpoint, weights)
+
+
+def test_resume_reads_a_checkpoint_without_the_start_score(monkeypatch, regions, weights, tmp_path):
+    out = tmp_path / "run"
+    with pytest.raises(KeyboardInterrupt):
+        _run(monkeypatch, StartScript(0.0, [0.2, 0.3, 0.35], kill_at=5), regions, weights, out)
+    path, state = T.latest_checkpoint(out)
+    del state["best_epoch"], state["start_metrics"]
+    torch.save(state, path)
+    res = _run(monkeypatch, StartScript(0.0, [0.2, 0.3, 0.35]), regions, weights, out)
+    assert res.best_epoch == 2 and len(res.history) == 3
+
+
+def test_keep_start_needs_val_regions(monkeypatch, regions, weights, tmp_path):
+    script = StartScript(0.4, [0.0] * 3)
+    res = _run(monkeypatch, script, (regions[0], []), weights, tmp_path / "run", keep_start=True)
+    assert (res.best_epoch, res.start_metrics, script.scored) == (2, {}, [])
+
+
+def test_keep_start_warns_when_no_val_label_lies_on_the_chips(
+    monkeypatch, write_region, regions, weights, tmp_path, caplog
+):
+    empty = write_region("empty", tiles=((8, 0),), boxes_px=[], split="val")
+    val = [r for r in load_regions(empty.parent) if r.id == "empty"]
+    with caplog.at_level(logging.WARNING, logger="fair_trees.train"):
+        res = _run(
+            monkeypatch,
+            StartScript(0.0, [0.0] * 3),
+            (regions[0], val),
+            weights,
+            tmp_path / "run",
+            keep_start=True,
+        )
+    assert res.best_epoch is None and "no label on the val chips" in caplog.text
+
+
+def test_keep_start_skips_start_weights_without_the_models_classes(
+    monkeypatch, write_region, weights, tmp_path
+):
+    d = write_region(
+        "g",
+        tiles=((0, 0), (1, 0)),
+        boxes_px=[(30, 30, 60, 70)],
+        groups_px=[(100, 100, 200, 200)],
+        classes=["tree", "tree_group"],
+    )
+    both = load_regions(d.parent)
+    script = StartScript(0.9, [0.1, 0.2, 0.3])
+    cfg = dataclasses.replace(CFG, num_classes=2)
+    res = _run(monkeypatch, script, (both, both), weights, tmp_path / "run", cfg=cfg, keep_start=True)
+    assert (res.best_epoch, res.start_metrics) == (2, {}) and -1 not in script.scored

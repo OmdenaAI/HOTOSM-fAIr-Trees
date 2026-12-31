@@ -450,6 +450,11 @@ class TrainResult:
     start_thresholds: dict[str, float] = dataclasses.field(default_factory=dict)
     # the per-tree crowns folder (``fine_tune(point_crowns=True)``), or None when the run used none
     point_crowns: Path | None = None
+    # the epoch whose weights ``best_checkpoint`` holds, or None when no epoch beat the start weights
+    # (``train(keep_start=True)``) and it holds those
+    best_epoch: int | None = None
+    # the start weights' val scores, scored as an epoch's are; empty without ``keep_start``
+    start_metrics: dict = dataclasses.field(default_factory=dict)
 
     @property
     def thresholds(self) -> dict[str, float]:
@@ -524,6 +529,8 @@ class _LoopState:
     sums: dict = dataclasses.field(default_factory=_fresh_sums)
     history: list[dict] = dataclasses.field(default_factory=list)
     best_metrics: dict = dataclasses.field(default_factory=dict)
+    best_epoch: int | None = None  # the epoch in best.pt; None: none yet, or the start weights
+    start_metrics: dict = dataclasses.field(default_factory=dict)
     done: bool = False
 
 
@@ -661,6 +668,7 @@ def train(
     on_epoch_end: Callable[[dict, int], None] | None = None,
     resume: bool = True,
     force: bool = False,
+    keep_start: bool = False,
     val_zooms: Sequence[int] = (20, 19),
     val_params: InferenceParams | None = None,
     num_workers: int = 2,
@@ -681,6 +689,11 @@ def train(
 
     Refused before the first epoch: data with no label of the model's classes on any train chip
     (``any_label_on_chips``), such as a labels file for another area; empty val chips are allowed.
+
+    With `keep_start`, the start weights are scored on val before the first step, as an epoch is, and
+    ``best.pt`` holds them unless an epoch's f1_max is strictly higher. That score is not in the history and
+    does not count for early stopping. It is skipped when val labels no class of the model, or when the
+    start weights lack one of its classes.
     """
     if not train_regions:
         raise ValueError("no train regions")
@@ -734,6 +747,18 @@ def train(
 
     s = _LoopState(patience_left=cfg.patience)
     last_path = None
+
+    def result() -> TrainResult:
+        return TrainResult(
+            out_dir / "best.pt",
+            last_path,
+            s.best_metrics,
+            s.history,
+            start_thresholds,
+            best_epoch=s.best_epoch,
+            start_metrics=s.start_metrics,
+        )
+
     found = latest_checkpoint(out_dir) if resume else None
     if resume and found is None and _checkpoints(out_dir):
         # a fresh start here would be rotated away by the old, higher-numbered checkpoints
@@ -745,9 +770,9 @@ def train(
         check_resume(
             state, config_hash=chash, w0_hash=w0, manifest_hash=manifest_hash, repo_sha=repo_sha, force=force
         )
-        s = _LoopState(**{f.name: state[f.name] for f in dataclasses.fields(_LoopState)})
+        s = _LoopState(**{f.name: state[f.name] for f in dataclasses.fields(_LoopState) if f.name in state})
         if s.done:
-            return TrainResult(out_dir / "best.pt", last_path, s.best_metrics, s.history, start_thresholds)
+            return result()
         model.load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
         sched.load_state_dict(state["scheduler"])
@@ -795,7 +820,28 @@ def train(
         }
         return save_file(state, out_dir, name, tmp_dir=tmp_dir, keep_last=cfg.keep_last)
 
+    def save_best(metrics: Mapping) -> None:
+        """The model's weights as best.pt, with its operating thresholds and their windows beside it."""
+        s.best_metrics = dict(metrics)
+        save_file(model.state_dict(), out_dir, "best.pt", tmp_dir=tmp_dir, keep_last=None)
+        if thresholds := _serving_thresholds(s.best_metrics, start_thresholds):
+            windows = {name: getattr(val_params, name) for name in WINDOW_FIELDS}
+            for name in thresholds.keys() - _thresholds(s.best_metrics).keys():
+                # not picked on this val set: the threshold holds at the start weights' window
+                field = _window_field(name)
+                windows[field] = start_windows.get(field, windows[field])
+            for name, values in (("windows.json", windows), ("thresholds.json", thresholds)):
+                part = out_dir / f"{name}.part"
+                part.write_text(json.dumps(values, indent=2))
+                os.replace(part, out_dir / name)
+
     out_dir.mkdir(parents=True, exist_ok=True)
+    if keep_start and found is None and val_units and weights_num_classes(weights) == num_classes:
+        if not any(len(u.gt_boxes) for units in val_units.values() for u in units):
+            logger.warning("no label on the val chips: no epoch can beat the start weights, so they are kept")
+        v = _validate(model, device, val_units, val_params, -1)
+        s.start_metrics = {f"val/{k}": float(value) for k, value in v.items()}
+        save_best(s.start_metrics)
     last_save = time.monotonic()
     for epoch in range(s.epoch, cfg.epochs):
         s.epoch = epoch
@@ -874,20 +920,13 @@ def train(
             if val_units:
                 s.best_f1, s.best_ap = max(s.best_f1, f1), ap
             s.patience_left = cfg.patience
-            s.best_metrics = dict(metrics)
-            save_file(model.state_dict(), out_dir, "best.pt", tmp_dir=tmp_dir, keep_last=None)
-            if thresholds := _serving_thresholds(s.best_metrics, start_thresholds):
-                windows = {name: getattr(val_params, name) for name in WINDOW_FIELDS}
-                for name in thresholds.keys() - _thresholds(s.best_metrics).keys():
-                    # not picked on this val set: the threshold holds at the start weights' window
-                    field = _window_field(name)
-                    windows[field] = start_windows.get(field, windows[field])
-                for name, values in (("windows.json", windows), ("thresholds.json", thresholds)):
-                    part = out_dir / f"{name}.part"
-                    part.write_text(json.dumps(values, indent=2))
-                    os.replace(part, out_dir / name)
         else:
             s.patience_left -= 1
+        # the start weights are a floor: they never change the schedule or the early stopping
+        beats_start = not s.start_metrics or f1 > s.start_metrics["val/f1_max"]
+        if beats_start and (improved or (s.start_metrics and s.best_epoch is None)):
+            s.best_epoch = epoch
+            save_best(metrics)
 
         s.history.append(
             {
@@ -911,7 +950,7 @@ def train(
             on_epoch_end({k: float(v) for k, v in {**metrics, **stats}.items()}, epoch)
         if s.patience_left == 0:
             break
-    return TrainResult(out_dir / "best.pt", last_path, s.best_metrics, s.history, start_thresholds)
+    return result()
 
 
 def fair_data_hash(train_chips: Sequence[Path], val_chips: Sequence[Path], labels_path: Path) -> str:
