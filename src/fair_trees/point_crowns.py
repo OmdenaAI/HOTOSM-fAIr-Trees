@@ -1,17 +1,15 @@
 """Per-tree crowns for OSM tree points without a size, sized by the start model's own detections.
 
 Each tree Point without a usable ``diameter_crown`` becomes a box: the start model's detection that
-covers it, or a square of the area's median detected crown where no detection does. Confident detections
-on no label become ignore zones, so unmapped trees are not learned as background.
+covers it, or a square of the area's median detected crown where no detection does. Detections on no label
+that score high enough for a user to see become ignore zones, so unmapped trees are not learned as background.
 
 Rules: only detections scoring at least ``SIZE_SCORE`` size a point; a point takes one detection and a
 detection serves one point; a detection covering two or more tree points sizes none of them; the median
 comes from points matched by train detections, falls back to ``FALLBACK_M`` below ``MIN_MATCHES`` matches
 and is clamped to ``CLAMP_M``; a matched box outside ``CLAMP_M`` counts as unmatched. A detection scoring
-at least ``IGNORE_SCORE`` that overlaps no final label is an unmapped crown: an ignore box, never a label.
-
-On Nungwi's OSM points, fine-tuning on these crowns matched a fine-tune on crown boxes drawn by an
-agentic annotation tool.
+at least ``ignore_score`` that overlaps no final label is an unmapped crown: an ignore box, never a label.
+A weaker one is learned as background: hidden from training, it could turn into a new visible box.
 
 Torch-free: numpy, pyproj and the serving path only.
 """
@@ -32,7 +30,7 @@ from fair_trees.preprocess import mosaic_chips
 from fair_trees.serve import RunFn, predict_mosaic
 
 SIZE_SCORE = 0.2  # v0.2.0's tree threshold: only detections it would keep size a point
-IGNORE_SCORE = 0.1  # unmapped crowns: wrongly ignoring a spot costs little
+IGNORE_SCORE = 0.175  # the score fAIr shows boxes at: a spot is ignored only where the start model shows one
 MIN_MATCHES = 30  # train points matched by a detection needed to trust the median
 FALLBACK_M = DEFAULT_CROWN_M
 CLAMP_M = (3.0, 9.0)
@@ -124,11 +122,13 @@ def crown_boxes(points: np.ndarray, matched: np.ndarray, boxes: np.ndarray, medi
     return out
 
 
-def unmapped_mask(boxes: np.ndarray, scores: np.ndarray, label_boxes: np.ndarray) -> np.ndarray:
-    """Per detection: scores at least ``IGNORE_SCORE`` and overlaps no label box with positive area."""
+def unmapped_mask(
+    boxes: np.ndarray, scores: np.ndarray, label_boxes: np.ndarray, ignore_score: float = IGNORE_SCORE
+) -> np.ndarray:
+    """Per detection: scores at least ``ignore_score`` and overlaps no label box with positive area."""
     boxes = np.asarray(boxes, np.float64).reshape(-1, 4)
     labels = np.asarray(label_boxes, np.float64).reshape(-1, 4)
-    return (np.asarray(scores, np.float64) >= IGNORE_SCORE) & ~_on_labels(boxes, labels)
+    return (np.asarray(scores, np.float64) >= ignore_score) & ~_on_labels(boxes, labels)
 
 
 def _position(feature: Mapping) -> tuple[float, float] | None:
@@ -198,12 +198,15 @@ def _other_label_boxes(features: Sequence[Mapping], skip: set[int], to_utm: Tran
     return boxes[np.isfinite(boxes).all(axis=1)]
 
 
-def size_point_labels(labels: dict, detections: Sequence[Detection]) -> tuple[dict, dict, dict]:
+def size_point_labels(
+    labels: dict, detections: Sequence[Detection], ignore_score: float = IGNORE_SCORE
+) -> tuple[dict, dict, dict]:
     """Crowns for a labels file's tree Points without a usable ``diameter_crown``, from detections.
 
     ``detections``: (EPSG:4326 box ``[w, s, e, n]``, score, split ``"train"`` or ``"val"``). Returns the
     labels GeoJSON with each such Point turned into a Polygon box (same properties; every other feature
-    unchanged), the ignore GeoJSON of the unmapped crowns (``score`` property) and the stats. Train and val
+    unchanged), the ignore GeoJSON of the unmapped crowns (those scoring at least ``ignore_score``, with
+    their ``score``) and the stats. Train and val
     points are both matched; a point's split is that of the detection that sized it, and only train ones
     set the median. Metric work happens in the UTM zone of the labels' centroid.
     """
@@ -261,7 +264,7 @@ def size_point_labels(labels: dict, detections: Sequence[Detection]) -> tuple[di
     bounds[kept] = det_4326[matched[kept]]  # the detection's own bounds, not a round trip
 
     label_boxes = np.concatenate([crowns_utm, _other_label_boxes(features, set(unsized), to_utm)])
-    free = unmapped_mask(det_utm, scores, label_boxes)
+    free = unmapped_mask(det_utm, scores, label_boxes, ignore_score)
 
     sized = copy.deepcopy(labels)
     for i, box in zip(unsized, bounds, strict=True):

@@ -62,7 +62,7 @@ from fair_trees.params import (
     parse_model_windows,
     parse_train_params,
 )
-from fair_trees.point_crowns import IGNORE_SCORE, detect_trees, size_point_labels
+from fair_trees.point_crowns import IGNORE_SCORE, SIZE_SCORE, detect_trees, size_point_labels
 from fair_trees.preprocess import preprocess_window
 from fair_trees.serve import RunFn
 
@@ -977,16 +977,18 @@ def _point_crowns(
     device: str | None,
     resume: bool,
     manifest_hash: str,
+    ignore_score: float,
 ) -> Path | None:
     """Size the labels' tree points without a diameter by the start model's detections over the train and
     val ``regions`` (``point_crowns.size_point_labels``) and write ``labels.geojson``, ``ignore.geojson`` and
     ``stats.json`` to ``out_dir/point_crowns``; that folder, or None when no point needs a size or the file
     masks those points (``masks_unsized_points``). On resume, the files of an earlier run are reused when
-    its ``key.json`` (the manifest hash, the start weights' hash and the detection windows and threshold)
-    matches; otherwise the points are sized again.
+    its ``key.json`` (the manifest hash, the start weights' hash, the detection windows and threshold and the
+    ignore score) matches; otherwise the points are sized again.
 
-    The detection pass decodes down to ``IGNORE_SCORE`` at the library's inference defaults; only the
-    windows come from `val_params`, so a caller's higher threshold cannot drop the ignore zones."""
+    The detection pass decodes down to the lower of `ignore_score` and ``SIZE_SCORE`` at the library's
+    inference defaults; only the windows come from `val_params`, so a caller's higher threshold cannot drop
+    the ignore zones."""
     labels = load_geojson(labels_path)
     _, unsized = tree_point_counts(labels)
     if not unsized:
@@ -1000,7 +1002,7 @@ def _point_crowns(
         InferenceParams(),
         window_m=base.window_m,
         group_window_m=base.group_window_m,
-        confidence_threshold=IGNORE_SCORE,
+        confidence_threshold=min(ignore_score, SIZE_SCORE),
     )
     model = build_model(weights, trainable_layers=0)
     key = {
@@ -1009,6 +1011,7 @@ def _point_crowns(
         "window_m": params.window_m,
         "group_window_m": params.group_window_m,
         "confidence_threshold": params.confidence_threshold,
+        "ignore_score": ignore_score,
     }
     folder = Path(out_dir) / "point_crowns"
     if all((folder / name).is_file() for name in _POINT_CROWN_FILES):
@@ -1022,7 +1025,7 @@ def _point_crowns(
     elif any((folder / name).is_file() for name in _POINT_CROWN_FILES):
         logger.info(f"point crowns: files are missing in {folder}, sizing the points again")
     run_fn = torch_run_fn(model, _device(device))
-    sized, ignore, stats = size_point_labels(labels, detect_trees(run_fn, regions, params))
+    sized, ignore, stats = size_point_labels(labels, detect_trees(run_fn, regions, params), ignore_score)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "key.json").unlink(missing_ok=True)  # written last: a half-written folder is never reused
     (folder / "labels.geojson").write_text(json.dumps(sized))
@@ -1044,6 +1047,7 @@ def fine_tune(
     on_epoch_end=None,
     resume: bool = True,
     point_crowns: bool = False,
+    crown_ignore_score: float = IGNORE_SCORE,
     **train_kwargs,
 ) -> TrainResult:
     """Fine-tune on a mapper's chips, already split into train and val by fAIr; no internal re-split.
@@ -1055,10 +1059,12 @@ def fine_tune(
 
     With `point_crowns`, tree points without a usable diameter (when the file labels them rather than
     masks them) get per-tree crowns from the start model's own detections over each train and val region
-    (on the training `device`, with the windows of `val_params`), and confident detections on no label
-    become ignore zones (``_point_crowns``, ``fair_trees.point_crowns``). Training then reads the sized
-    labels; the manifest hash still covers the original labels file.
+    (on the training `device`, with the windows of `val_params`), and detections scoring at least
+    `crown_ignore_score` on no label become ignore zones (``_point_crowns``, ``fair_trees.point_crowns``).
+    Training then reads the sized labels; the manifest hash still covers the original labels file.
     """
+    if not 0 < crown_ignore_score <= 1:
+        raise ValueError(f"crown_ignore_score must be in (0, 1], got {crown_ignore_score}")
     train_kwargs.setdefault("manifest_hash", fair_data_hash(train_chips, val_chips, labels_path))
     hp = hyperparameters or {}
     cfg = parse_train_params(hyperparameters)
@@ -1075,6 +1081,7 @@ def fine_tune(
             device=train_kwargs.get("device"),
             resume=resume,
             manifest_hash=train_kwargs["manifest_hash"],
+            ignore_score=crown_ignore_score,
         )
     if crowns is not None:
         sized, ignore = crowns / "labels.geojson", crowns / "ignore.geojson"
