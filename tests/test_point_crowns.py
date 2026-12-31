@@ -54,9 +54,11 @@ def test_crown_boxes_keep_matched_boxes_in_range():
 def test_unmapped_mask_needs_score_and_no_overlap():
     boxes = np.array([[0, 0, 5, 5], [10, 10, 15, 15], [20, 20, 25, 25], [5, 0, 9, 5]], float)
     labels = np.array([[1, 1, 5, 3]], float)
-    # on a label; free; free but below 0.1; touching the label only at an edge (no positive overlap: free)
-    got = pc.unmapped_mask(boxes, np.array([0.5, 0.5, 0.05, 0.5]), labels)
-    assert got.tolist() == [False, True, False, True]
+    # on a label; free; free but below 0.175; touching the label only at an edge (no positive overlap: free)
+    scores = np.array([0.5, 0.175, 0.17, 0.5])
+    assert pc.unmapped_mask(boxes, scores, labels).tolist() == [False, True, False, True]
+    assert pc.unmapped_mask(boxes, scores, labels, 0.17).tolist() == [False, True, True, True]
+    assert pc.unmapped_mask(boxes, scores, labels, 0.3).tolist() == [False, False, False, True]
 
 
 # --- size_point_labels: fixtures laid out in metres in Nungwi's UTM zone, given in longitude and latitude
@@ -147,15 +149,18 @@ def test_size_point_labels_pertree_box_in_range():
     np.testing.assert_allclose(
         _utm_bounds(sized["features"][1]), [X0 + 98, Y0 - 2, X0 + 102, Y0 + 2], atol=0.01
     )
-    assert stats["pertree_boxes_kept"] == {"train": 1, "val": 0} and stats["pertree_rejected_size"] == 1
+    assert (
+        stats["pertree_boxes_kept"] == {"train": 1, "val": 0, "test": 0}
+        and stats["pertree_rejected_size"] == 1
+    )
 
 
 def test_size_point_labels_ignore_zone():
-    dets = [_det(X0, Y0, 5.0, 0.9), _det(X0 + 200, Y0, 5.0, 0.15), _det(X0 + 300, Y0, 5.0, 0.05)]
+    dets = [_det(X0, Y0, 5.0, 0.9), _det(X0 + 200, Y0, 5.0, 0.18), _det(X0 + 300, Y0, 5.0, 0.15)]
     _, ignore, stats = pc.size_point_labels(_fc([_tree(X0, Y0)]), dets)
     assert stats["unmapped"] == 1
     (zone,) = ignore["features"]
-    assert zone["properties"] == {"score": 0.15}
+    assert zone["properties"] == {"score": 0.18}
     w, s, e, n = dets[1][0]
     assert zone["geometry"] == {"type": "Polygon", "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]}
 
@@ -164,8 +169,8 @@ def test_size_point_labels_median_from_train_matches_only():
     trees, dets = _base()
     sized, _, stats = pc.size_point_labels(_fc(trees), dets)
     assert stats["median_m"] == pytest.approx(6.0, abs=0.01) and stats["fallback"] is False
-    assert stats["matched"] == {"train": 30, "val": 5}
-    assert stats["pertree_boxes_kept"] == {"train": 30, "val": 5}
+    assert stats["matched"] == {"train": 30, "val": 5, "test": 0}
+    assert stats["pertree_boxes_kept"] == {"train": 30, "val": 5, "test": 0}
     val = sized["features"][30]
     np.testing.assert_allclose(_utm_bounds(val), [X0 - 4, Y0 + 96, X0 + 4, Y0 + 104], atol=0.01)
 
@@ -173,13 +178,13 @@ def test_size_point_labels_median_from_train_matches_only():
 def test_size_point_labels_unmatched_point_gets_the_median_square():
     trees, dets = _base()
     trees.append(_tree(X0 + 2000, Y0))
-    dets.append(_det(X0 + 2000, Y0, 8.0, 0.15))  # below the sizing score: it sizes nothing
+    dets.append(_det(X0 + 2000, Y0, 8.0, 0.18))  # below the sizing score: it sizes nothing
     sized, ignore, stats = pc.size_point_labels(_fc(trees), dets)
     assert stats["matched"]["train"] == 30 and stats["sizing_detections"] == 35
     np.testing.assert_allclose(
         _utm_bounds(sized["features"][-1]), [X0 + 1997, Y0 - 3, X0 + 2003, Y0 + 3], atol=0.01
     )
-    assert ignore["features"] == []  # the 0.15 detection overlaps that point's median square
+    assert ignore["features"] == []  # the 0.18 detection overlaps that point's median square
 
 
 def test_size_point_labels_box_over_two_points_sizes_neither():
@@ -189,7 +194,7 @@ def test_size_point_labels_box_over_two_points_sizes_neither():
     dets.append(_det(X0 + 6001, Y0, 8.0, 0.9))
     sized, _, stats = pc.size_point_labels(_fc(trees), dets)
     assert stats["skipped_multi_point_boxes"] == 1
-    assert stats["matched"] == {"train": 30, "val": 5} and stats["detections"] == 36
+    assert stats["matched"] == {"train": 30, "val": 5, "test": 0} and stats["detections"] == 36
     np.testing.assert_allclose(
         _utm_bounds(sized["features"][-2]), [X0 + 5997, Y0 - 3, X0 + 6003, Y0 + 3], atol=0.01
     )
@@ -437,7 +442,88 @@ def test_fine_tune_point_crowns_reused_on_resume(
         "window_m",
         "group_window_m",
         "confidence_threshold",
+        "ignore_score",
     }
+
+
+@pytest.mark.parametrize(("score", "decoded", "zones"), [(0.25, 0.2, 1), (0.5, 0.2, 0), (0.05, 0.05, 1)])
+def test_fine_tune_crown_ignore_score(
+    train_module, monkeypatch, point_dataset, start_weights, tmp_path, score, decoded, zones
+):
+    chips, labels = point_dataset
+    calls = []
+    _stub_detections(monkeypatch, calls)
+    res = _fine_tune(
+        train_module,
+        monkeypatch,
+        chips,
+        labels,
+        start_weights,
+        tmp_path / "ft",
+        point_crowns=True,
+        crown_ignore_score=score,
+    )
+    # a cut-off above the sizing score still decodes the detections that size a point
+    assert {p.confidence_threshold for p in calls} == {decoded}
+    ignore = json.loads((res.point_crowns / "ignore.geojson").read_text())["features"]
+    assert sum(f["properties"]["score"] == pytest.approx(0.3) for f in ignore) == 2 * zones
+
+
+def test_fine_tune_test_chips_are_only_sized(
+    train_module, monkeypatch, write_oam_chip, geo, start_weights, tmp_path
+):
+    T = train_module
+    # train at tiles 0-2, val at 3, test at 6; the stub finds one tree and one free spot per mosaic
+    chips = [write_oam_chip(2**19 + i, 2**19, 20) for i in (0, 1, 2, 3, 6)]
+    labels = tmp_path / "labels.geojson"
+    points = [(40 + 256 * i, 120) for i in (0, 3, 6)]
+    trees = [geo.point_feature(p, tags={"natural": "tree"}) for p in points]
+    labels.write_text(json.dumps({"type": "FeatureCollection", "features": trees}))
+    calls, trained = [], []
+    _stub_detections(monkeypatch, calls)
+    real_train = T.train
+
+    def spy_train(cfg, train_regions, val_regions, **kw):
+        trained.extend(p for r in [*train_regions, *val_regions] for ps in r.chips.values() for p in ps)
+        return real_train(cfg, train_regions, val_regions, **kw)
+
+    monkeypatch.setattr(T, "train", spy_train)
+
+    def run(name, **kw):
+        folder = _fine_tune(
+            T, monkeypatch, chips[:4], labels, start_weights, tmp_path / name, point_crowns=True, **kw
+        ).point_crowns
+        return [
+            json.loads((folder / f).read_text()) for f in ("labels.geojson", "ignore.geojson", "stats.json")
+        ]
+
+    without, _, stats_without = run("without")
+    sized, ignore, stats = run("with", test_chips=chips[4:])
+    assert chips[4] not in trained
+    assert stats["matched"] == {"train": 1, "val": 1, "test": 1} and stats_without["matched"]["test"] == 0
+    assert stats["median_m"] == stats_without["median_m"]
+    # train and val labels are the same; the test tree takes its detection's box instead of the median square
+    assert sized["features"][:2] == without["features"][:2] and sized["features"][2] != without["features"][2]
+    east = max(x for f in ignore["features"] for x, _ in f["geometry"]["coordinates"][0])
+    assert east > trees[2]["geometry"]["coordinates"][0]  # the free spot on the test chip is an ignore zone
+
+
+def test_fine_tune_refuses_a_bad_crown_ignore_score(
+    train_module, monkeypatch, point_dataset, start_weights, tmp_path
+):
+    chips, labels = point_dataset
+    for score in (0.0, 1.5):
+        with pytest.raises(ValueError, match="crown_ignore_score"):
+            _fine_tune(
+                train_module,
+                monkeypatch,
+                chips,
+                labels,
+                start_weights,
+                tmp_path / "ft",
+                point_crowns=True,
+                crown_ignore_score=score,
+            )
 
 
 class _Refused(Exception):
@@ -479,7 +565,7 @@ def test_fine_tune_point_crowns_redetected_when_labels_change_before_a_checkpoin
     assert _crowns_key(out)["manifest_hash"] == T.fair_data_hash(chips[:3], chips[3:], labels)
 
 
-def test_fine_tune_point_crowns_redetected_when_weights_change(
+def test_fine_tune_point_crowns_redetected_when_weights_or_ignore_score_change(
     train_module, monkeypatch, point_dataset, start_weights, tmp_path
 ):
     import torch
@@ -503,6 +589,9 @@ def test_fine_tune_point_crowns_redetected_when_weights_change(
         _fine_tune(T, monkeypatch, chips, labels, other, out, point_crowns=True)
     assert len(calls) == 4
     assert _crowns_key(out)["weights_hash"] != first_key["weights_hash"]
+    with pytest.raises(_Refused):
+        _fine_tune(T, monkeypatch, chips, labels, other, out, point_crowns=True, crown_ignore_score=0.19)
+    assert len(calls) == 6  # another ignore score sizes the points again
 
 
 def test_fine_tune_point_crowns_redetected_when_files_are_missing(

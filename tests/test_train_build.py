@@ -6,9 +6,10 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("torchvision")
 
+from reference_decoder import make_anchors  # noqa: E402
 from torchvision.ops.misc import FrozenBatchNorm2d  # noqa: E402
 
-from fair_trees.decode import make_anchors  # noqa: E402
+from fair_trees.graph import TOPK_CANDIDATES  # noqa: E402
 from fair_trees.train import build_model, checkpoint_num_classes, torch_run_fn  # noqa: E402
 
 
@@ -69,13 +70,13 @@ def test_strict_load_rejects_trainable_bn_layout(tmp_path):
         build_model(tmp_path / "bn.pt", trainable_layers=3)
 
 
-def test_torch_run_fn_shapes_match_numpy_anchors(model3):
+def test_torch_run_fn_gives_candidates_from_every_level(model3):
     run = torch_run_fn(model3, torch.device("cpu"))
     batch = np.zeros((1, 3, 256, 320), np.float32)
-    cls, reg = run(batch)
-    a = sum(len(x) for x in make_anchors(256, 320))
-    assert cls.shape == (1, a, 1) and reg.shape == (1, a, 4)
-    assert cls.dtype == np.float32 and not model3.training
+    boxes, scores, labels = run(batch)
+    n = sum(min(TOPK_CANDIDATES, len(x)) for x in make_anchors(256, 320))
+    assert boxes.shape == (1, n, 4) and scores.shape == labels.shape == (1, n)
+    assert boxes.dtype == scores.dtype == np.float32 and not model3.training
 
 
 def _cls_weight(state):
@@ -103,12 +104,12 @@ def test_expand_k1_to_k2_keeps_tree_rows(model3, tmp_path):
     assert torch.allclose(new[bias_key][1::2], torch.full((9,), -math.log(99)))
     assert torch.equal(_cls_weight(new)[1::2], _cls_weight(b.state_dict())[1::2])
     assert 0.005 < float(_cls_weight(new)[1::2].std()) < 0.015
-    batch = np.random.default_rng(0).normal(size=(1, 3, 128, 160)).astype(np.float32)
-    cls1, _ = torch_run_fn(model3, torch.device("cpu"))(batch)
-    cls2, _ = torch_run_fn(a, torch.device("cpu"))(batch)
+    batch = np.random.default_rng(0).random((1, 3, 128, 160), np.float32)
+    _, scores1, _ = torch_run_fn(model3, torch.device("cpu"))(batch)
+    _, scores2, labels2 = torch_run_fn(a, torch.device("cpu"))(batch)
     # The tree rows are bit-equal (asserted above), but a 2-class conv sums in another order than a
     # 1-class one on some CPUs: logits near -5 differed by 1.5e-5 on a CI runner.
-    np.testing.assert_allclose(cls2[..., 0], cls1[..., 0], atol=1e-4)
+    np.testing.assert_allclose(scores2[labels2 == 1], scores1[0], atol=1e-6)
 
 
 def test_expansion_keeps_state_metadata(model3):

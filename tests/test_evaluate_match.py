@@ -5,12 +5,14 @@ pytest.importorskip("scipy")
 
 from fair_trees.evaluate import (  # noqa: E402
     Counts,
+    PointMatches,
     aoi_f1,
     assign_pairs,
     average_precision,
     count_matches,
     iou_matrix,
     match_hungarian,
+    match_points,
     point_in_box_recall,
     prf,
 )
@@ -102,3 +104,34 @@ def test_count_matches_never_lower():
     for _ in range(200):
         pred, gt = boxes(rng.integers(1, 12)), boxes(rng.integers(1, 12))
         assert count_matches(pred, gt).tp >= _old_rule_tp(pred, gt)
+
+
+def test_match_points_is_one_to_one():
+    point, two = np.array([[10.0, 10.0]]), np.array([[10.0, 10.0], [12.0, 12.0]])
+    boxes = np.array([[5, 5, 15, 15], [6, 6, 14, 14]], float)
+    assert match_points(boxes, np.array([0.8, 0.9]), point).tolist() == [-1, 0]  # the higher score goes first
+    # one box over two points claims the one nearest its centre
+    assert match_points(np.array([[7, 7, 16, 16]], float), np.array([0.9]), two).tolist() == [1]
+    # the next box takes the point that is left
+    assert match_points(np.array([[7, 7, 16, 16]] * 2, float), np.array([0.9, 0.8]), two).tolist() == [1, 0]
+
+
+def test_match_points_edges_and_empty_sides():
+    box = np.array([[5, 5, 15, 15]], float)
+    assert match_points(box, np.array([0.9]), np.array([[15.0, 5.0]])).tolist() == [0]
+    assert match_points(box, np.array([0.9]), np.array([[15.1, 5.0]])).tolist() == [-1]
+    assert match_points(box, np.array([0.9]), np.zeros((0, 2))).tolist() == [-1]
+    assert match_points(np.zeros((0, 4)), np.zeros(0), np.array([[1.0, 1.0]])).tolist() == []
+
+
+def test_point_matches_at_equals_matching_again():
+    rng = np.random.default_rng(0)
+    corners = rng.uniform(0, 90, (60, 2))
+    boxes = np.concatenate([corners, corners + rng.uniform(5, 20, (60, 2))], axis=1)
+    scores, points = rng.uniform(0, 1, 60).round(1), rng.uniform(0, 100, (40, 2))
+    matches = PointMatches(scores, match_points(boxes, scores, points) >= 0, len(points))
+    for t in (0.0, 0.1, 0.35, 0.5, 0.9, 1.0):
+        kept = scores > t
+        tp = int((match_points(boxes[kept], scores[kept], points) >= 0).sum())
+        assert matches.at(t) == Counts(tp=tp, fp=int(kept.sum()) - tp, fn=len(points) - tp)
+    assert matches.at(0.0).tp > matches.at(0.5).tp > 0

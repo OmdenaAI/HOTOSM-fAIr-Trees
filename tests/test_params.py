@@ -228,5 +228,5 @@ def test_known_key_with_bad_value_still_raises():
 
 
 def test_onnx_names():
-    assert INPUT_NAME == "images"
-    assert OUTPUT_NAMES == ("cls_logits", "bbox_regression")
+    assert INPUT_NAME == "image"
+    assert OUTPUT_NAMES == ("boxes", "scores", "labels")

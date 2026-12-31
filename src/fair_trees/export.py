@@ -1,4 +1,4 @@
-"""Raw-head ONNX export: backbone, FPN and heads only (no anchors, decoding or NMS)."""
+"""ONNX export of the serving graph: a window in, candidate boxes, scores and labels out."""
 
 import argparse
 import io
@@ -9,26 +9,13 @@ from pathlib import Path
 
 import onnx
 import torch
-from torch import nn
 from torchvision.models.detection import RetinaNet
 
+from fair_trees.graph import ServingGraph
 from fair_trees.params import INPUT_NAME, OUTPUT_NAMES, THRESHOLDS_KEY, WINDOWS_KEY
 from fair_trees.train import build_model
 
 OPSET = 17
-
-
-class _RawHead(nn.Module):
-    """Backbone + head returning `(cls_logits, bbox_regression)` tensors."""
-
-    def __init__(self, model: RetinaNet) -> None:
-        super().__init__()
-        self.backbone = model.backbone
-        self.head = model.head
-
-    def forward(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        out = self.head(list(self.backbone(images).values()))
-        return out["cls_logits"], out["bbox_regression"]
 
 
 def export_onnx_bytes(
@@ -38,29 +25,30 @@ def export_onnx_bytes(
     thresholds: Mapping[str, float] | None = None,
     windows: Mapping[str, float] | None = None,
 ) -> bytes:
-    """Export the raw network with dynamic H, W and anchor count; returns the ONNX file bytes.
+    """Export ``ServingGraph`` with dynamic batch, H, W and candidate count; returns the ONNX file bytes.
 
     ``thresholds`` (class name -> val-picked threshold, as train writes ``thresholds.json``) travel in the
     model's metadata under ``THRESHOLDS_KEY``, and ``windows`` (the val windows they were picked at, as
     ``windows.json``) under ``WINDOWS_KEY``; ``predict_session`` reads both."""
-    wrapper = _RawHead(model).eval().cpu()
+    graph = ServingGraph(model).eval().cpu()
     dummy = torch.zeros(1, 3, 800, 800)
     buf = io.BytesIO()
     with warnings.catch_warnings():
-        # The legacy TorchScript exporter is chosen on purpose (dynamo=False); silence only its
-        # own deprecation notices.
+        # The legacy TorchScript exporter is chosen on purpose (dynamo=False); silence only its own
+        # deprecation notices and torchvision's box code wrapping constants and traced sizes in tensors.
         warnings.filterwarnings("ignore", message="You are using the legacy TorchScript-based ONNX")
         warnings.filterwarnings("ignore", message="The feature will be removed")
+        warnings.filterwarnings("ignore", message="torch.tensor results are registered as constants")
+        warnings.filterwarnings("ignore", message="To copy construct from a tensor")
         torch.onnx.export(
-            wrapper,
+            graph,
             (dummy,),
             buf,
             input_names=[INPUT_NAME],
             output_names=list(OUTPUT_NAMES),
             dynamic_axes={
-                INPUT_NAME: {2: "height", 3: "width"},
-                "cls_logits": {1: "anchors"},
-                "bbox_regression": {1: "anchors"},
+                INPUT_NAME: {0: "batch", 2: "height", 3: "width"},
+                **{name: {0: "batch", 1: "candidates"} for name in OUTPUT_NAMES},
             },
             opset_version=opset,
             dynamo=False,

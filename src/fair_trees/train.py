@@ -52,6 +52,7 @@ from fair_trees.evaluate import (
     pick_threshold,
     region_units,
 )
+from fair_trees.graph import ServingGraph
 from fair_trees.params import (
     CLASSES,
     WINDOW_FIELDS,
@@ -62,7 +63,7 @@ from fair_trees.params import (
     parse_model_windows,
     parse_train_params,
 )
-from fair_trees.point_crowns import IGNORE_SCORE, detect_trees, size_point_labels
+from fair_trees.point_crowns import IGNORE_SCORE, SIZE_SCORE, detect_trees, size_point_labels
 from fair_trees.preprocess import preprocess_window
 from fair_trees.serve import RunFn
 
@@ -148,19 +149,14 @@ def _device(name: str | None) -> torch.device:
 
 
 def torch_run_fn(model: RetinaNet, device: torch.device) -> RunFn:
-    """Raw network forward (backbone, FPN, head) on numpy batches, returning numpy outputs."""
+    """``ServingGraph``, the module the ONNX file is exported from, on numpy batches with numpy outputs."""
     model.eval()
-    model.to(device)
+    graph = ServingGraph(model).to(device)
 
-    def run(batch: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def run(batch: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         with torch.inference_mode():
-            x = torch.from_numpy(batch).to(device)
-            feats = list(model.backbone(x).values())
-            out = model.head(feats)
-            return (
-                out["cls_logits"].float().cpu().numpy(),
-                out["bbox_regression"].float().cpu().numpy(),
-            )
+            boxes, scores, labels = graph(torch.from_numpy(batch).to(device))
+            return boxes.cpu().numpy(), scores.cpu().numpy(), labels.cpu().numpy()
 
     return run
 
@@ -450,6 +446,11 @@ class TrainResult:
     start_thresholds: dict[str, float] = dataclasses.field(default_factory=dict)
     # the per-tree crowns folder (``fine_tune(point_crowns=True)``), or None when the run used none
     point_crowns: Path | None = None
+    # the epoch whose weights ``best_checkpoint`` holds, or None when no epoch beat the start weights
+    # (``train(keep_start=True)``) and it holds those
+    best_epoch: int | None = None
+    # the start weights' val scores, scored as an epoch's are; empty without ``keep_start``
+    start_metrics: dict = dataclasses.field(default_factory=dict)
 
     @property
     def thresholds(self) -> dict[str, float]:
@@ -524,6 +525,8 @@ class _LoopState:
     sums: dict = dataclasses.field(default_factory=_fresh_sums)
     history: list[dict] = dataclasses.field(default_factory=list)
     best_metrics: dict = dataclasses.field(default_factory=dict)
+    best_epoch: int | None = None  # the epoch in best.pt; None: none yet, or the start weights
+    start_metrics: dict = dataclasses.field(default_factory=dict)
     done: bool = False
 
 
@@ -661,6 +664,7 @@ def train(
     on_epoch_end: Callable[[dict, int], None] | None = None,
     resume: bool = True,
     force: bool = False,
+    keep_start: bool = False,
     val_zooms: Sequence[int] = (20, 19),
     val_params: InferenceParams | None = None,
     num_workers: int = 2,
@@ -681,6 +685,11 @@ def train(
 
     Refused before the first epoch: data with no label of the model's classes on any train chip
     (``any_label_on_chips``), such as a labels file for another area; empty val chips are allowed.
+
+    With `keep_start`, the start weights are scored on val before the first step, as an epoch is, and
+    ``best.pt`` holds them unless an epoch's f1_max is strictly higher. That score is not in the history and
+    does not count for early stopping. It is skipped when val labels no class of the model, or when the
+    start weights lack one of its classes.
     """
     if not train_regions:
         raise ValueError("no train regions")
@@ -734,6 +743,18 @@ def train(
 
     s = _LoopState(patience_left=cfg.patience)
     last_path = None
+
+    def result() -> TrainResult:
+        return TrainResult(
+            out_dir / "best.pt",
+            last_path,
+            s.best_metrics,
+            s.history,
+            start_thresholds,
+            best_epoch=s.best_epoch,
+            start_metrics=s.start_metrics,
+        )
+
     found = latest_checkpoint(out_dir) if resume else None
     if resume and found is None and _checkpoints(out_dir):
         # a fresh start here would be rotated away by the old, higher-numbered checkpoints
@@ -745,9 +766,9 @@ def train(
         check_resume(
             state, config_hash=chash, w0_hash=w0, manifest_hash=manifest_hash, repo_sha=repo_sha, force=force
         )
-        s = _LoopState(**{f.name: state[f.name] for f in dataclasses.fields(_LoopState)})
+        s = _LoopState(**{f.name: state[f.name] for f in dataclasses.fields(_LoopState) if f.name in state})
         if s.done:
-            return TrainResult(out_dir / "best.pt", last_path, s.best_metrics, s.history, start_thresholds)
+            return result()
         model.load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
         sched.load_state_dict(state["scheduler"])
@@ -795,7 +816,28 @@ def train(
         }
         return save_file(state, out_dir, name, tmp_dir=tmp_dir, keep_last=cfg.keep_last)
 
+    def save_best(metrics: Mapping) -> None:
+        """The model's weights as best.pt, with its operating thresholds and their windows beside it."""
+        s.best_metrics = dict(metrics)
+        save_file(model.state_dict(), out_dir, "best.pt", tmp_dir=tmp_dir, keep_last=None)
+        if thresholds := _serving_thresholds(s.best_metrics, start_thresholds):
+            windows = {name: getattr(val_params, name) for name in WINDOW_FIELDS}
+            for name in thresholds.keys() - _thresholds(s.best_metrics).keys():
+                # not picked on this val set: the threshold holds at the start weights' window
+                field = _window_field(name)
+                windows[field] = start_windows.get(field, windows[field])
+            for name, values in (("windows.json", windows), ("thresholds.json", thresholds)):
+                part = out_dir / f"{name}.part"
+                part.write_text(json.dumps(values, indent=2))
+                os.replace(part, out_dir / name)
+
     out_dir.mkdir(parents=True, exist_ok=True)
+    if keep_start and found is None and val_units and weights_num_classes(weights) == num_classes:
+        if not any(len(u.gt_boxes) for units in val_units.values() for u in units):
+            logger.warning("no label on the val chips: no epoch can beat the start weights, so they are kept")
+        v = _validate(model, device, val_units, val_params, -1)
+        s.start_metrics = {f"val/{k}": float(value) for k, value in v.items()}
+        save_best(s.start_metrics)
     last_save = time.monotonic()
     for epoch in range(s.epoch, cfg.epochs):
         s.epoch = epoch
@@ -874,20 +916,13 @@ def train(
             if val_units:
                 s.best_f1, s.best_ap = max(s.best_f1, f1), ap
             s.patience_left = cfg.patience
-            s.best_metrics = dict(metrics)
-            save_file(model.state_dict(), out_dir, "best.pt", tmp_dir=tmp_dir, keep_last=None)
-            if thresholds := _serving_thresholds(s.best_metrics, start_thresholds):
-                windows = {name: getattr(val_params, name) for name in WINDOW_FIELDS}
-                for name in thresholds.keys() - _thresholds(s.best_metrics).keys():
-                    # not picked on this val set: the threshold holds at the start weights' window
-                    field = _window_field(name)
-                    windows[field] = start_windows.get(field, windows[field])
-                for name, values in (("windows.json", windows), ("thresholds.json", thresholds)):
-                    part = out_dir / f"{name}.part"
-                    part.write_text(json.dumps(values, indent=2))
-                    os.replace(part, out_dir / name)
         else:
             s.patience_left -= 1
+        # the start weights are a floor: they never change the schedule or the early stopping
+        beats_start = not s.start_metrics or f1 > s.start_metrics["val/f1_max"]
+        if beats_start and (improved or (s.start_metrics and s.best_epoch is None)):
+            s.best_epoch = epoch
+            save_best(metrics)
 
         s.history.append(
             {
@@ -911,13 +946,18 @@ def train(
             on_epoch_end({k: float(v) for k, v in {**metrics, **stats}.items()}, epoch)
         if s.patience_left == 0:
             break
-    return TrainResult(out_dir / "best.pt", last_path, s.best_metrics, s.history, start_thresholds)
+    return result()
 
 
-def fair_data_hash(train_chips: Sequence[Path], val_chips: Sequence[Path], labels_path: Path) -> str:
+def fair_data_hash(
+    train_chips: Sequence[Path],
+    val_chips: Sequence[Path],
+    labels_path: Path,
+    test_chips: Sequence[Path] = (),
+) -> str:
     """sha256 over each chip's split, name and bytes (in name order) and the labels file's bytes."""
     h = hashlib.sha256()
-    for split, chips in (("train", train_chips), ("val", val_chips)):
+    for split, chips in (("train", train_chips), ("val", val_chips), ("test", test_chips)):
         for path in sorted(map(Path, chips), key=lambda p: p.name):
             h.update(f"{split}/{path.name}\n".encode())
             h.update(hashlib.sha256(path.read_bytes()).digest())
@@ -938,16 +978,18 @@ def _point_crowns(
     device: str | None,
     resume: bool,
     manifest_hash: str,
+    ignore_score: float,
 ) -> Path | None:
-    """Size the labels' tree points without a diameter by the start model's detections over the train and
-    val ``regions`` (``point_crowns.size_point_labels``) and write ``labels.geojson``, ``ignore.geojson`` and
+    """Size the labels' tree points without a diameter by the start model's detections over the ``regions`` of
+    every split (``point_crowns.size_point_labels``) and write ``labels.geojson``, ``ignore.geojson`` and
     ``stats.json`` to ``out_dir/point_crowns``; that folder, or None when no point needs a size or the file
     masks those points (``masks_unsized_points``). On resume, the files of an earlier run are reused when
-    its ``key.json`` (the manifest hash, the start weights' hash and the detection windows and threshold)
-    matches; otherwise the points are sized again.
+    its ``key.json`` (the manifest hash, the start weights' hash, the detection windows and threshold and the
+    ignore score) matches; otherwise the points are sized again.
 
-    The detection pass decodes down to ``IGNORE_SCORE`` at the library's inference defaults; only the
-    windows come from `val_params`, so a caller's higher threshold cannot drop the ignore zones."""
+    The detection pass decodes down to the lower of `ignore_score` and ``SIZE_SCORE`` at the library's
+    inference defaults; only the windows come from `val_params`, so a caller's higher threshold cannot drop
+    the ignore zones."""
     labels = load_geojson(labels_path)
     _, unsized = tree_point_counts(labels)
     if not unsized:
@@ -961,7 +1003,7 @@ def _point_crowns(
         InferenceParams(),
         window_m=base.window_m,
         group_window_m=base.group_window_m,
-        confidence_threshold=IGNORE_SCORE,
+        confidence_threshold=min(ignore_score, SIZE_SCORE),
     )
     model = build_model(weights, trainable_layers=0)
     key = {
@@ -970,6 +1012,7 @@ def _point_crowns(
         "window_m": params.window_m,
         "group_window_m": params.group_window_m,
         "confidence_threshold": params.confidence_threshold,
+        "ignore_score": ignore_score,
     }
     folder = Path(out_dir) / "point_crowns"
     if all((folder / name).is_file() for name in _POINT_CROWN_FILES):
@@ -983,7 +1026,7 @@ def _point_crowns(
     elif any((folder / name).is_file() for name in _POINT_CROWN_FILES):
         logger.info(f"point crowns: files are missing in {folder}, sizing the points again")
     run_fn = torch_run_fn(model, _device(device))
-    sized, ignore, stats = size_point_labels(labels, detect_trees(run_fn, regions, params))
+    sized, ignore, stats = size_point_labels(labels, detect_trees(run_fn, regions, params), ignore_score)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "key.json").unlink(missing_ok=True)  # written last: a half-written folder is never reused
     (folder / "labels.geojson").write_text(json.dumps(sized))
@@ -1005,6 +1048,8 @@ def fine_tune(
     on_epoch_end=None,
     resume: bool = True,
     point_crowns: bool = False,
+    test_chips: Sequence[Path] = (),
+    crown_ignore_score: float = IGNORE_SCORE,
     **train_kwargs,
 ) -> TrainResult:
     """Fine-tune on a mapper's chips, already split into train and val by fAIr; no internal re-split.
@@ -1016,11 +1061,15 @@ def fine_tune(
 
     With `point_crowns`, tree points without a usable diameter (when the file labels them rather than
     masks them) get per-tree crowns from the start model's own detections over each train and val region
-    (on the training `device`, with the windows of `val_params`), and confident detections on no label
-    become ignore zones (``_point_crowns``, ``fair_trees.point_crowns``). Training then reads the sized
-    labels; the manifest hash still covers the original labels file.
+    (on the training `device`, with the windows of `val_params`), and detections scoring at least
+    `crown_ignore_score` on no label become ignore zones (``_point_crowns``, ``fair_trees.point_crowns``).
+    Training then reads the sized labels; the manifest hash still covers the original labels file.
+    `test_chips` get crowns and ignore zones too, so a held-out part can be scored on the same labels. They
+    are used for nothing else: not to train, to pick the epoch or for the median crown size.
     """
-    train_kwargs.setdefault("manifest_hash", fair_data_hash(train_chips, val_chips, labels_path))
+    if not 0 < crown_ignore_score <= 1:
+        raise ValueError(f"crown_ignore_score must be in (0, 1], got {crown_ignore_score}")
+    train_kwargs.setdefault("manifest_hash", fair_data_hash(train_chips, val_chips, labels_path, test_chips))
     hp = hyperparameters or {}
     cfg = parse_train_params(hyperparameters)
     train_regions = load_fair_dataset(train_chips, labels_path, split="train")
@@ -1028,7 +1077,7 @@ def fine_tune(
     crowns = None
     if point_crowns:
         crowns = _point_crowns(
-            [*train_regions, *val_regions],
+            [*train_regions, *val_regions, *load_fair_dataset(test_chips, labels_path, split="test")],
             labels_path,
             weights=weights,
             out_dir=out_dir,
@@ -1036,6 +1085,7 @@ def fine_tune(
             device=train_kwargs.get("device"),
             resume=resume,
             manifest_hash=train_kwargs["manifest_hash"],
+            ignore_score=crown_ignore_score,
         )
     if crowns is not None:
         sized, ignore = crowns / "labels.geojson", crowns / "ignore.geojson"

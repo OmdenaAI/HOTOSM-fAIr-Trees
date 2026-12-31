@@ -7,6 +7,7 @@ from affine import Affine
 
 from fair_trees.dataset import (
     boxes_in_window,
+    label_points,
     label_rings,
     labels_to_boxes,
     load_fair_dataset,
@@ -327,3 +328,22 @@ def test_load_fair_dataset_groups_tiles(write_oam_chip, tmp_path, geo, caplog):
     assert all(r.split == "val" and r.source == "fair" and r.labels_path == labels for r in regions)
     assert regions[0].valid_area_m2 == pytest.approx(2 * (256 * geo.res20) ** 2, rel=1e-3)
     assert "photo.tif" in caplog.text
+
+
+def test_label_points(geo, origin):
+    tree = {"natural": "tree"}
+    square, other = geo.box_polygon((10, 20, 60, 90)), geo.box_polygon((100, 0, 120, 10))
+    two_parts = {"type": "MultiPolygon", "coordinates": [square["coordinates"], other["coordinates"]]}
+    fc = geo.feature_collection([square, two_parts])
+    fc["features"] += geo.feature_collection([geo.box_polygon((0, 0, 9, 9))], label=2)["features"]
+    fc["features"] += [geo.point_feature((50, 80), tags=tree), geo.point_feature((150, 70), tags=tree)]
+    centres = [[35, 55], [35, 55], [110, 5], [50, 80], [150, 70]]
+    np.testing.assert_allclose(label_points(fc, origin), centres, atol=1e-3)
+    # with most points sized, the one without a size is masked but still a labelled tree
+    fc["features"] = [
+        geo.point_feature((50, 80), tags=tree | {"diameter_crown": "5"}),
+        geo.point_feature((150, 70), tags=tree),
+    ]
+    assert len(labels_to_boxes(fc, origin)) == 1
+    np.testing.assert_allclose(label_points(fc, origin), [[50, 80], [150, 70]], atol=1e-3)
+    assert label_points(geo.feature_collection([]), origin).shape == (0, 2)

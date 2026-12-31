@@ -1,4 +1,4 @@
-"""Window preprocessing shared by training and ONNX serving: normalise, resize, pad."""
+"""Chip mosaics, windows, and the window resize that training and ONNX serving share."""
 
 import logging
 import math
@@ -37,30 +37,42 @@ class WindowScale:
     scale_y: float
 
 
-def preprocess_window(rgb_hwc: np.ndarray) -> tuple[np.ndarray, WindowScale]:
-    """Normalise, resize (short side 800, long side <= 1333) and zero-pad to a multiple of 32.
+def resize_window(rgb_hwc: np.ndarray) -> tuple[np.ndarray, WindowScale]:
+    """Scale to [0, 1] and resize (short side 800, long side <= 1333): the input of the serving graph.
 
-    Returns a C-contiguous float32 batch of shape (1, 3, Hp, Wp).
+    Returns a C-contiguous float32 batch of shape (1, 3, H, W).
     """
     if rgb_hwc.ndim != 3 or rgb_hwc.shape[2] != 3 or rgb_hwc.dtype != np.uint8:
         raise ValueError(f"expected uint8 array of shape (H, W, 3), got {rgb_hwc.shape} {rgb_hwc.dtype}")
     h, w = rgb_hwc.shape[:2]
-
-    mean = np.asarray(IMAGE_MEAN, dtype=np.float32)
-    std = np.asarray(IMAGE_STD, dtype=np.float32)
-    x = (rgb_hwc.astype(np.float32) / 255.0 - mean) / std
+    x = rgb_hwc.astype(np.float32) / 255.0
 
     scale = min(MIN_SIZE / min(h, w), MAX_SIZE / max(h, w))
     rh, rw = math.floor(h * scale), math.floor(w * scale)
 
-    hp = math.ceil(rh / SIZE_DIVISIBLE) * SIZE_DIVISIBLE
-    wp = math.ceil(rw / SIZE_DIVISIBLE) * SIZE_DIVISIBLE
-    batch = np.zeros((1, 3, hp, wp), np.float32)
+    batch = np.empty((1, 3, rh, rw), np.float32)
     for c in range(3):
         channel = np.ascontiguousarray(x[:, :, c], dtype=np.float32)
         resized = Image.fromarray(channel).resize((rw, rh), Image.Resampling.BILINEAR)
-        batch[0, c, :rh, :rw] = np.asarray(resized, dtype=np.float32)
+        batch[0, c] = np.asarray(resized, dtype=np.float32)
     return batch, WindowScale(rw, rh, rw / w, rh / h)
+
+
+def preprocess_window(rgb_hwc: np.ndarray) -> tuple[np.ndarray, WindowScale]:
+    """`resize_window`, then normalise and zero-pad to a multiple of 32: the backbone input training uses.
+
+    The serving graph does these last two steps itself. Returns a C-contiguous float32 batch of shape
+    (1, 3, Hp, Wp).
+    """
+    resized, scale = resize_window(rgb_hwc)
+    mean = np.asarray(IMAGE_MEAN, dtype=np.float32).reshape(3, 1, 1)
+    std = np.asarray(IMAGE_STD, dtype=np.float32).reshape(3, 1, 1)
+    rh, rw = resized.shape[2:]
+    hp = math.ceil(rh / SIZE_DIVISIBLE) * SIZE_DIVISIBLE
+    wp = math.ceil(rw / SIZE_DIVISIBLE) * SIZE_DIVISIBLE
+    batch = np.zeros((1, 3, hp, wp), np.float32)
+    batch[..., :rh, :rw] = (resized - mean) / std
+    return batch, scale
 
 
 @dataclass(frozen=True, eq=False)
@@ -259,9 +271,9 @@ def is_blank(mosaic: Mosaic, window: Window, min_valid_fraction: float) -> bool:
 
 
 def preprocess(image_path: Path, chip_size: int) -> tuple[np.ndarray, WindowScale]:
-    """Single-chip contract: read one chip of chip_size x chip_size and preprocess it."""
+    """Single-chip contract: read one chip of chip_size x chip_size and resize it for the serving graph."""
     rgb, _, _ = read_chip(image_path)
     if rgb.shape[:2] != (chip_size, chip_size):
         got = f"{rgb.shape[1]}x{rgb.shape[0]}"
         raise ValueError(f"{Path(image_path).name}: chip is {got}, expected {chip_size}x{chip_size}")
-    return preprocess_window(rgb)
+    return resize_window(rgb)

@@ -10,15 +10,22 @@ Tags: [V] verified (source code, checkpoint, dataset card, paper, or arithmetic 
   `build_model` assembles the network by hand with FrozenBatchNorm2d and loads with `strict=True` [V].
 
 ## 2. Preprocessing
-- Order: normalise, then resize (short side 800, long side <= 1333, PIL bilinear, size = floor(h * scale)),
-  then zero-pad to a multiple of 32. Padding after normalising gives 0 = the mean colour, as torchvision does [V].
-- One function (`preprocess_window`) serves training and inference, so both resize identically [P].
+- Order: scale to [0, 1], resize (short side 800, long side <= 1333, PIL bilinear, size = floor(h * scale)),
+  normalise, then zero-pad to a multiple of 32. Padding after normalising gives 0 = the mean colour, as
+  torchvision does [V].
+- One function (`resize_window`) resizes for training and inference [V]. The serving graph normalises and pads
+  inside; training does the same in `preprocess_window`, equal to within 1e-6 [V: tests/test_graph.py].
 
 ## 3. Anchors and decoding
 - Sizes (32, 40, 50), (64, 80, 101), (128, 161, 203), (256, 322, 406), (512, 645, 812): int-truncated [V].
 - 120,087 anchors at 800 x 800 (13,343 locations x 9); P6 stride at 800 is 61 px [V].
-- Decode mirrors `postprocess_detections`: sigmoid, score > threshold, top 1,000 per level,
-  dw/dh clamped at log(1000/16), clip to the resized image, NMS, 300 cap [V].
+- `ServingGraph`, run in torch and exported to ONNX, ends with the sigmoid, the top 1,000 per class and level,
+  dw/dh clamped at log(1000/16) and the clip to the resized image. Score > threshold, NMS and the 300 cap follow
+  in numpy [V].
+- Top-k before the threshold keeps the same boxes as after it, as in `postprocess_detections`: the best 1,000
+  above a threshold are the best 1,000 of all, minus those not above it [V: reasoning, tested].
+- Autocast in bfloat16 rounds the cell anchors torchvision's generator keeps, by up to 2 px on P7, so the
+  serving graph builds its own [V: tests/test_graph.py].
 - Confidence-sweep equivalence: decoding at a low threshold then filtering by score equals decoding at the
   higher threshold, because every stage is greedy by score or score-independent [V: reasoning, tested].
 

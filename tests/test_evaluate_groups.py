@@ -3,7 +3,8 @@ import pytest
 
 pytest.importorskip("scipy")
 
-from fair_trees.decode import make_anchors  # noqa: E402
+from reference_decoder import graph_outputs, make_anchors, padded_hw  # noqa: E402
+
 from fair_trees.evaluate import EvalUnit, evaluate_units  # noqa: E402
 from fair_trees.params import InferenceParams  # noqa: E402
 from fair_trees.preprocess import mosaic_chips, window_grid  # noqa: E402
@@ -20,11 +21,11 @@ def _one_confident_window(n_windows):
     calls = []
 
     def run(batch):
-        n = sum(len(a) for a in make_anchors(batch.shape[2], batch.shape[3]))
+        n = sum(len(a) for a in make_anchors(*padded_hw(*batch.shape[2:])))
         cls = np.full((1, n, 2), -10.0, np.float32)
         cls[0, P7_BIG, 1] = 3.0 if len(calls) % n_windows == 0 else -3.0
         calls.append(batch.shape)
-        return cls, np.zeros((1, n, 4), np.float32)
+        return graph_outputs(cls, np.zeros((1, n, 4), np.float32), batch.shape[2:])
 
     return run
 

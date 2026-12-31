@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from fair_trees.params import IMAGE_MEAN, IMAGE_STD
-from fair_trees.preprocess import WindowScale, preprocess_window
+from fair_trees.preprocess import WindowScale, preprocess_window, resize_window
 
 
 def test_resize_floor_and_pad_is_exactly_zero():
@@ -19,6 +19,13 @@ def test_values_are_normalised_not_0_255():
     batch, _ = preprocess_window(np.full((400, 400, 3), 255, np.uint8))
     expected = (1.0 - np.array(IMAGE_MEAN)) / np.array(IMAGE_STD)
     np.testing.assert_allclose(batch[0, :, 400, 400], expected, atol=1e-5)
+
+
+def test_resize_window_is_unpadded_rgb_in_0_1():
+    batch, scale = resize_window(np.random.default_rng(0).integers(0, 256, (256, 300, 3), dtype=np.uint8))
+    assert batch.shape == (1, 3, 800, 937) and batch.dtype == np.float32 and batch.flags["C_CONTIGUOUS"]
+    assert (scale.resized_height, scale.resized_width) == (800, 937)
+    assert 0.0 <= batch.min() < 0.1 and 0.9 < batch.max() <= 1.0
 
 
 def test_max_size_cap():

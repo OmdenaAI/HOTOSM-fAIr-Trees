@@ -24,8 +24,8 @@ MAX_MOSAIC_PIXELS = 2**28  # 16384 x 16384 px, ~1 GiB of RGB + valid mask across
 CLASSES = ("tree", "tree_group")  # head order; GeoJSON label and output class number = index + 1
 GROUP_MERGE_RULES = ("join", "overlap", "drop_edge")  # see decode.merge_group_detections
 
-INPUT_NAME = "images"
-OUTPUT_NAMES = ("cls_logits", "bbox_regression")
+INPUT_NAME = "image"
+OUTPUT_NAMES = ("boxes", "scores", "labels")
 THRESHOLDS_KEY = "fair_trees.confidence_thresholds"  # ONNX metadata: JSON {class name: val-picked threshold}
 WINDOWS_KEY = "fair_trees.windows_m"  # ONNX metadata: JSON {window field: metres the thresholds were picked}
 WINDOW_FIELDS = ("window_m", "group_window_m")
