@@ -38,7 +38,7 @@ class WindowScale:
 
 
 def resize_window(rgb_hwc: np.ndarray) -> tuple[np.ndarray, WindowScale]:
-    """Scale to [0, 1] and resize (short side 800, long side <= 1333).
+    """Scale to [0, 1] and resize (short side 800, long side <= 1333): the input of the serving graph.
 
     Returns a C-contiguous float32 batch of shape (1, 3, H, W).
     """
@@ -61,7 +61,7 @@ def resize_window(rgb_hwc: np.ndarray) -> tuple[np.ndarray, WindowScale]:
 def preprocess_window(rgb_hwc: np.ndarray) -> tuple[np.ndarray, WindowScale]:
     """`resize_window`, then normalise and zero-pad to a multiple of 32: the backbone input training uses.
 
-    Returns a C-contiguous float32 batch of shape
+    The serving graph does these last two steps itself. Returns a C-contiguous float32 batch of shape
     (1, 3, Hp, Wp).
     """
     resized, scale = resize_window(rgb_hwc)
@@ -271,9 +271,9 @@ def is_blank(mosaic: Mosaic, window: Window, min_valid_fraction: float) -> bool:
 
 
 def preprocess(image_path: Path, chip_size: int) -> tuple[np.ndarray, WindowScale]:
-    """Single-chip contract: read one chip of chip_size x chip_size and preprocess it."""
+    """Single-chip contract: read one chip of chip_size x chip_size and resize it for the serving graph."""
     rgb, _, _ = read_chip(image_path)
     if rgb.shape[:2] != (chip_size, chip_size):
         got = f"{rgb.shape[1]}x{rgb.shape[0]}"
         raise ValueError(f"{Path(image_path).name}: chip is {got}, expected {chip_size}x{chip_size}")
-    return preprocess_window(rgb)
+    return resize_window(rgb)

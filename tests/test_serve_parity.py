@@ -15,7 +15,13 @@ ort = pytest.importorskip("onnxruntime")
 
 from fair_trees.decode import merge_group_detections  # noqa: E402
 from fair_trees.export import export_onnx_bytes  # noqa: E402
-from fair_trees.params import OUTPUT_NAMES, THRESHOLDS_KEY, WINDOWS_KEY, InferenceParams  # noqa: E402
+from fair_trees.params import (  # noqa: E402
+    INPUT_NAME,
+    OUTPUT_NAMES,
+    THRESHOLDS_KEY,
+    WINDOWS_KEY,
+    InferenceParams,
+)
 from fair_trees.preprocess import mosaic_chips  # noqa: E402
 from fair_trees.serve import ort_run_fn, predict_group_parts, predict_session  # noqa: E402
 from fair_trees.train import build_model, torch_run_fn  # noqa: E402
@@ -35,7 +41,10 @@ class TorchSession:
         self._metadata = metadata
 
     def get_inputs(self):
-        return [SimpleNamespace(name="images")]
+        return [SimpleNamespace(name=INPUT_NAME)]
+
+    def get_outputs(self):
+        return [SimpleNamespace(name=name) for name in OUTPUT_NAMES]
 
     def get_modelmeta(self):
         return SimpleNamespace(custom_metadata_map=self._metadata)

@@ -40,7 +40,8 @@ DEFAULT_VAL = {"zooms": [20, 19], "max_regions": None, "window_m": 40.0, "group_
 MERGED_GROUPS = {"score": 0.2, "gap_m": 2.0, "min_crowns": 8}
 MLFLOW_EXPERIMENT = "fair_trees"
 PARITY_UNITS = 3
-PARITY_ATOL = 2e-3
+PARITY_ATOL = 1e-4  # scores; closer ones count as tied
+PARITY_ATOL_PX = 0.05
 
 
 def load_config(path: Path) -> dict:
@@ -308,7 +309,7 @@ def _num_classes(run_fn: "RunFn") -> int:
     """Classes the model outputs, from one forward pass on an empty window."""
     import numpy as np
 
-    return run_fn(np.zeros((1, 3, 800, 800), np.float32))[0].shape[-1]
+    return int(run_fn(np.zeros((1, 3, 800, 800), np.float32))[2].max())
 
 
 def _merged_groups(
@@ -586,7 +587,7 @@ def export(
 
     from fair_trees.export import checkpoint_thresholds, checkpoint_windows, export_onnx_bytes
     from fair_trees.params import WINDOW_FIELDS
-    from fair_trees.preprocess import preprocess_window
+    from fair_trees.preprocess import resize_window
     from fair_trees.serve import ort_run_fn
     from fair_trees.train import build_model, torch_run_fn
 
@@ -610,13 +611,24 @@ def export(
 
     torch_run = torch_run_fn(model, torch.device("cpu"))
     ort_run = ort_run_fn(onnxruntime.InferenceSession(data, providers=["CPUExecutionProvider"]))
-    max_abs_diff = 0.0
+    score_diff, box_diff_px, compared = 0.0, 0.0, 0
     for unit in units:
-        batch, _ = preprocess_window(unit.mosaic.rgb)
-        for t, o in zip(torch_run(batch), ort_run(batch), strict=True):
-            max_abs_diff = max(max_abs_diff, float(np.max(np.abs(t - o))))
+        batch, _ = resize_window(unit.mosaic.rgb)
+        (t_boxes, t_scores, _), (o_boxes, o_scores, _) = torch_run(batch), ort_run(batch)
+        score_diff = max(score_diff, float(np.abs(t_scores - o_scores).max()))
+        # candidates with nearly equal scores may swap places, so boxes are compared where scores stand apart
+        gap = t_scores[0, :-1] - t_scores[0, 1:]
+        apart = np.append(gap > PARITY_ATOL, False) & np.append(True, np.abs(gap) > PARITY_ATOL)
+        compared += int(apart.sum())
+        box_diff_px = max(box_diff_px, float(np.abs(t_boxes - o_boxes)[0, apart].max(initial=0.0)))
 
-    result = {"max_abs_diff": max_abs_diff, "pass": max_abs_diff <= PARITY_ATOL, "windows": len(units)}
+    result = {
+        "max_score_diff": score_diff,
+        "max_box_diff_px": box_diff_px,
+        "boxes_compared": compared,
+        "pass": score_diff <= PARITY_ATOL and box_diff_px <= PARITY_ATOL_PX and compared > 0,
+        "windows": len(units),
+    }
     _write_json(out_dir / "export.json", result)
     return result
 

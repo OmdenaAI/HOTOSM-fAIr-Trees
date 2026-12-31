@@ -192,6 +192,7 @@ def test_preprocess_single_chip_contract(write_oam_chip):
     path = write_oam_chip()
     batch, scale = preprocess(path, 256)
     assert batch.shape == (1, 3, 800, 800) and scale.resized_width == 800
+    assert 0.0 <= batch.min() and 0.9 < batch.max() <= 1.0  # RGB in [0, 1], as the exported model takes it
     with pytest.raises(ValueError, match="256"):
         preprocess(path, 512)
 

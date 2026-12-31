@@ -52,6 +52,7 @@ from fair_trees.evaluate import (
     pick_threshold,
     region_units,
 )
+from fair_trees.graph import ServingGraph
 from fair_trees.params import (
     CLASSES,
     WINDOW_FIELDS,
@@ -148,19 +149,14 @@ def _device(name: str | None) -> torch.device:
 
 
 def torch_run_fn(model: RetinaNet, device: torch.device) -> RunFn:
-    """Raw network forward (backbone, FPN, head) on numpy batches, returning numpy outputs."""
+    """``ServingGraph``, the module the ONNX file is exported from, on numpy batches with numpy outputs."""
     model.eval()
-    model.to(device)
+    graph = ServingGraph(model).to(device)
 
-    def run(batch: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def run(batch: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         with torch.inference_mode():
-            x = torch.from_numpy(batch).to(device)
-            feats = list(model.backbone(x).values())
-            out = model.head(feats)
-            return (
-                out["cls_logits"].float().cpu().numpy(),
-                out["bbox_regression"].float().cpu().numpy(),
-            )
+            boxes, scores, labels = graph(torch.from_numpy(batch).to(device))
+            return boxes.cpu().numpy(), scores.cpu().numpy(), labels.cpu().numpy()
 
     return run
 
