@@ -24,6 +24,13 @@ uv sync                          # serving core only
 uv sync --extra train --extra test   # everything, CPU torch wheels
 ```
 
+## Changes in 0.3.1
+
+- With `point_crowns=True`, the area's median crown size is used from 10 matched train points (it was 30); below that a
+  point without a detection still gets a 4 m square. Checked by size against crown boxes that an agentic annotation
+  tool drew in two areas, the median of 10 random matches fits better than 4 m in about 76% of draws in Nungwi and
+  nearly all in Kakuma. The ONNX format and the weights are unchanged.
+
 ## Changes in 0.3.0
 
 - `train(keep_start=True)`, also through `fine_tune`, returns the start weights when no epoch scores above them on
@@ -103,7 +110,7 @@ first detects trees over each train, val and test (`test_chips`) region, on the 
 with the windows of `val_params` and the library's other inference defaults, decoding down to a score of
 0.175. Each point then takes the detection box that covers it (score at least 0.2, one detection per point, 3
 to 9 m). A point without one gets a square of the area's median detected crown, which falls back to 4 m below
-30 matches. Detections scoring at least 0.175 (`crown_ignore_score`) that overlap no label become ignore
+10 matches. Detections scoring at least 0.175 (`crown_ignore_score`) that overlap no label become ignore
 zones. They are not learned as background; weaker ones are, so that a spot the start model does not show
 cannot turn into a new visible box. The sized labels, the ignore zones and the counts are written to
 `out_dir/point_crowns/`, and `result.point_crowns` points there; a resumed run reuses them when the data,

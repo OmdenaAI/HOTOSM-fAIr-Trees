@@ -32,7 +32,7 @@ from fair_trees.serve import RunFn, predict_mosaic
 
 SIZE_SCORE = 0.2  # v0.2.0's tree threshold: only detections it would keep size a point
 IGNORE_SCORE = 0.175  # the score fAIr shows boxes at: a spot is ignored only where the start model shows one
-MIN_MATCHES = 30  # train points matched by a detection needed to trust the median
+MIN_MATCHES = 10  # train points matched by a detection needed to trust the median over FALLBACK_M
 FALLBACK_M = DEFAULT_CROWN_M
 CLAMP_M = (3.0, 9.0)
 SPLITS = ("train", "val", "test")
