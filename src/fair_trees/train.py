@@ -953,10 +953,15 @@ def train(
     return result()
 
 
-def fair_data_hash(train_chips: Sequence[Path], val_chips: Sequence[Path], labels_path: Path) -> str:
+def fair_data_hash(
+    train_chips: Sequence[Path],
+    val_chips: Sequence[Path],
+    labels_path: Path,
+    test_chips: Sequence[Path] = (),
+) -> str:
     """sha256 over each chip's split, name and bytes (in name order) and the labels file's bytes."""
     h = hashlib.sha256()
-    for split, chips in (("train", train_chips), ("val", val_chips)):
+    for split, chips in (("train", train_chips), ("val", val_chips), ("test", test_chips)):
         for path in sorted(map(Path, chips), key=lambda p: p.name):
             h.update(f"{split}/{path.name}\n".encode())
             h.update(hashlib.sha256(path.read_bytes()).digest())
@@ -979,8 +984,8 @@ def _point_crowns(
     manifest_hash: str,
     ignore_score: float,
 ) -> Path | None:
-    """Size the labels' tree points without a diameter by the start model's detections over the train and
-    val ``regions`` (``point_crowns.size_point_labels``) and write ``labels.geojson``, ``ignore.geojson`` and
+    """Size the labels' tree points without a diameter by the start model's detections over the ``regions`` of
+    every split (``point_crowns.size_point_labels``) and write ``labels.geojson``, ``ignore.geojson`` and
     ``stats.json`` to ``out_dir/point_crowns``; that folder, or None when no point needs a size or the file
     masks those points (``masks_unsized_points``). On resume, the files of an earlier run are reused when
     its ``key.json`` (the manifest hash, the start weights' hash, the detection windows and threshold and the
@@ -1047,6 +1052,7 @@ def fine_tune(
     on_epoch_end=None,
     resume: bool = True,
     point_crowns: bool = False,
+    test_chips: Sequence[Path] = (),
     crown_ignore_score: float = IGNORE_SCORE,
     **train_kwargs,
 ) -> TrainResult:
@@ -1062,10 +1068,12 @@ def fine_tune(
     (on the training `device`, with the windows of `val_params`), and detections scoring at least
     `crown_ignore_score` on no label become ignore zones (``_point_crowns``, ``fair_trees.point_crowns``).
     Training then reads the sized labels; the manifest hash still covers the original labels file.
+    `test_chips` get crowns and ignore zones too, so a held-out part can be scored on the same labels. They
+    are used for nothing else: not to train, to pick the epoch or for the median crown size.
     """
     if not 0 < crown_ignore_score <= 1:
         raise ValueError(f"crown_ignore_score must be in (0, 1], got {crown_ignore_score}")
-    train_kwargs.setdefault("manifest_hash", fair_data_hash(train_chips, val_chips, labels_path))
+    train_kwargs.setdefault("manifest_hash", fair_data_hash(train_chips, val_chips, labels_path, test_chips))
     hp = hyperparameters or {}
     cfg = parse_train_params(hyperparameters)
     train_regions = load_fair_dataset(train_chips, labels_path, split="train")
@@ -1073,7 +1081,7 @@ def fine_tune(
     crowns = None
     if point_crowns:
         crowns = _point_crowns(
-            [*train_regions, *val_regions],
+            [*train_regions, *val_regions, *load_fair_dataset(test_chips, labels_path, split="test")],
             labels_path,
             weights=weights,
             out_dir=out_dir,

@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
@@ -15,6 +16,7 @@ from fair_trees.dataset import (
     MIN_BOX_FRACTION,
     Region,
     burn_boxes,
+    label_points,
     labels_to_boxes,
     load_geojson,
     masked_crown_boxes,
@@ -106,20 +108,56 @@ def aoi_f1(units: Sequence[Counts]) -> float:
     return sum((u.tp + u.fn) * prf(u)[2] for u in units) / total
 
 
-def point_in_box_recall(points: np.ndarray, boxes: np.ndarray) -> float:
-    """Share of (x, y) points inside any xyxy box, edges inclusive."""
+def points_in_boxes(points: np.ndarray, boxes: np.ndarray) -> np.ndarray:
+    """(points, boxes) bool: whether (x, y) point i lies inside xyxy box j, edges inclusive."""
     points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
-    if len(points) == 0:
-        return 0.0
     boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
     x, y = points[:, None, 0], points[:, None, 1]
-    inside = (
+    return (
         (x >= boxes[None, :, 0])
         & (x <= boxes[None, :, 2])
         & (y >= boxes[None, :, 1])
         & (y <= boxes[None, :, 3])
     )
-    return float(inside.any(axis=1).mean())
+
+
+def point_in_box_recall(points: np.ndarray, boxes: np.ndarray) -> float:
+    """Share of (x, y) points inside any xyxy box, edges inclusive."""
+    inside = points_in_boxes(points, boxes)
+    return float(inside.any(axis=1).mean()) if len(inside) else 0.0
+
+
+def match_points(boxes: np.ndarray, scores: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Per box, the index of the point it claims, or -1: by descending score, each box claims the free point
+    it covers nearest its centre."""
+    boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    covers = points_in_boxes(points, boxes)
+    centres = (boxes[:, :2] + boxes[:, 2:]) / 2
+    claims = np.full(len(boxes), -1, dtype=int)
+    free = np.ones(len(points), dtype=bool)
+    for j in np.argsort(-np.asarray(scores, dtype=np.float64), kind="stable"):
+        covered = np.flatnonzero(covers[:, j] & free)
+        if len(covered):
+            claims[j] = covered[np.argmin(np.hypot(*(points[covered] - centres[j]).T))]
+            free[claims[j]] = False
+    return claims
+
+
+@dataclass(frozen=True)
+class PointMatches:
+    """One unit's tree boxes matched one-to-one to its labelled tree points (``match_points``)."""
+
+    scores: np.ndarray  # (N,) per box
+    hits: np.ndarray  # (N,) bool, whether the box claimed a point
+    n_points: int
+
+    def at(self, threshold: float) -> Counts:
+        """Counts of the boxes scoring above ``threshold``. Boxes claim points by descending score, so this
+        equals matching those boxes alone."""
+        kept = self.hits[self.scores > threshold]
+        tp = int(kept.sum())
+        return Counts(tp=tp, fp=len(kept) - tp, fn=self.n_points - tp)
 
 
 SWEEP_THRESHOLDS = np.round(np.linspace(0.05, 0.95, 19), 2)
@@ -140,6 +178,7 @@ class EvalUnit:
     gt_boxes: np.ndarray
     ignore_mask: np.ndarray | None = None
     meta: Mapping[str, str] = field(default_factory=dict)
+    points: np.ndarray | None = None  # labelled tree points (mosaic pixels), for the point score
 
 
 @dataclass
@@ -159,6 +198,8 @@ class EvalReport:
     pick_sweep: list[dict] = field(default_factory=list)  # P/R/F1 at each of PICK_THRESHOLDS
     # the same at IoU > REPORT_IOU, the stricter match fAIr's platform metric uses (no per-unit counts)
     pick_sweep_iou50: list[dict] = field(default_factory=list)
+    # per unit, its tree boxes against its labelled points; empty without ``point_labels``
+    point_matches: list[PointMatches] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         """JSON-native view: python scalars, lists and str-keyed dicts only."""
@@ -183,6 +224,11 @@ class EvalReport:
 
     def unit_counts(self) -> list[Counts]:
         return [Counts(u["tp"], u["fp"], u["fn"]) for u in self.units]
+
+    def point_counts(self, threshold: float | None = None) -> list[Counts]:
+        """Per unit, the point score's counts at ``threshold`` (default the operating point)."""
+        t = self.confidence_threshold if threshold is None else threshold
+        return [m.at(t) for m in self.point_matches]
 
 
 def _drop_ignored(dets: Detections, mask: np.ndarray) -> Detections:
@@ -224,6 +270,9 @@ def evaluate_units(
     Trees are filtered after the cross-window merge (greedy NMS keeps the same boxes either way). Groups are
     filtered per window before their cross-window join, as serving filters them, since a low-score cut box
     would otherwise widen a confident one.
+
+    Tree boxes of units with ``points`` are also matched to those points (``point_matches``). Nothing is left
+    out of that score: ``ignore_mask`` does not apply to it.
     """
     low_params = dataclasses.replace(
         params, confidence_threshold=min(decode_threshold, params.confidence_threshold), class_thresholds=()
@@ -231,6 +280,7 @@ def evaluate_units(
     masks = [
         np.asarray(u.ignore_mask, dtype=bool) if ignore and u.ignore_mask is not None else None for u in units
     ]
+    point_matches = []
     if class_index == 1:
         if group_parts is None:
             group_parts = [predict_group_parts(run_fn, u.mosaic, low_params) for u in units]
@@ -245,6 +295,9 @@ def evaluate_units(
         decoded = []
         for u, mask in zip(units, masks, strict=True):
             dets = predict_mosaic_classes(run_fn, u.mosaic, low_params, (class_index,))[0]
+            if u.points is not None:
+                hits = match_points(dets.boxes, dets.scores, u.points) >= 0
+                point_matches.append(PointMatches(dets.scores, hits, len(u.points)))
             decoded.append(dets if mask is None else _drop_ignored(dets, mask))
 
         def at(i: int, t: float) -> Detections:
@@ -305,6 +358,7 @@ def evaluate_units(
         breakdown=breakdown,
         pick_sweep=pick_sweep,
         pick_sweep_iou50=pick_sweep_iou50,
+        point_matches=point_matches,
     )
 
 
@@ -327,8 +381,21 @@ def f1_at(report: EvalReport, threshold: float) -> dict:
     raise KeyError(f"{threshold} is not one of the pick thresholds {list(PICK_THRESHOLDS)}")
 
 
+def _on_valid(points: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """The (x, y) points whose pixel is inside the image and valid."""
+    h, w = valid.shape
+    col, row = np.floor(points).astype(int).T
+    keep = (col >= 0) & (col < w) & (row >= 0) & (row < h)
+    keep[keep] = valid[row[keep], col[keep]]
+    return points[keep]
+
+
 def region_units(
-    regions: Sequence[Region], *, zooms: Sequence[int] = (20, 19), label: int = 1
+    regions: Sequence[Region],
+    *,
+    zooms: Sequence[int] = (20, 19),
+    label: int = 1,
+    point_labels: Path | None = None,
 ) -> list[EvalUnit]:
     """One unit per mosaic of each region labelling class ``label`` (1 tree, 2 tree_group), at the first of
     ``zooms`` the region has (else its lowest).
@@ -338,8 +405,15 @@ def region_units(
     tree predictions inside a group polygon are both ignored, and so are group predictions inside a group
     the 40 % rule drops at the unit's edge. The label drop does not depend on ``ignore`` in
     ``evaluate_units``, so with ``ignore=False`` tree predictions inside groups score as false positives.
+
+    ``point_labels`` is a labels file whose trees become each unit's ``points`` (``label_points``), all of
+    them that lie on a valid pixel. It can differ from the regions' own labels file, for example when that
+    one holds crowns made from these points.
     """
+    if point_labels is not None and label != 1:
+        raise ValueError("point_labels scores trees only")
     name = CLASSES[label - 1]
+    trees = load_geojson(point_labels) if point_labels is not None else None
     units = []
     for region in regions:
         if name not in region.classes:
@@ -375,6 +449,9 @@ def region_units(
                     mosaic=m,
                     gt_boxes=gt,
                     ignore_mask=mask,
+                    points=None
+                    if trees is None
+                    else _on_valid(label_points(trees, m.transform_3857), m.valid),
                     meta={"source": region.source, "biome": region.biome, "zoom": str(z)},
                 )
             )
@@ -391,11 +468,16 @@ def evaluate_regions(
     iou_threshold: float = 0.4,
     ignore: bool = True,
     label: int = 1,
+    point_labels: Path | None = None,
 ) -> EvalReport:
-    """Evaluate class ``label`` on region mosaics with crowd ignore; see ``region_units`` for the units."""
+    """Evaluate class ``label`` on region mosaics with crowd ignore; see ``region_units`` for the units.
+
+    With ``point_labels`` (trees only), the same detections are also scored against that file's tree points
+    (``EvalReport.point_counts``).
+    """
     return evaluate_units(
         run_fn,
-        region_units(regions, zooms=zooms, label=label),
+        region_units(regions, zooms=zooms, label=label, point_labels=point_labels),
         params,
         thresholds=thresholds,
         iou_threshold=iou_threshold,

@@ -31,6 +31,11 @@ uv sync --extra train --extra test   # everything, CPU torch wheels
 - With `point_crowns=True`, only detections scoring at least 0.175 (it was 0.1) become ignore zones; the
   `crown_ignore_score` argument of `fine_tune` sets the score. Weaker detections on no label are learned as background.
 
+- `evaluate_regions(point_labels=...)` also scores the tree boxes against the labelled tree points, one to one and with
+  nothing left out: `EvalReport.point_counts` gives the counts at any threshold from the same prediction pass.
+- `fine_tune(test_chips=...)` gives a held-out part per-tree crowns and ignore zones too, so that it can be scored on the
+  same kind of labels. Those chips are never trained on.
+
 ## Changes in 0.2.1
 
 - `train.build_model` takes the checkpoint as bytes as well as a file path.
@@ -86,19 +91,19 @@ Calling `fine_tune` again on the same `out_dir` resumes an interrupted run, or r
 
 Mappers usually give OSM tree points with no `diameter_crown`. By default each such point is a 4 m square and
 any tree without a point is learned as background. With `fine_tune(..., point_crowns=True)` the start model
-first detects trees over each train and val region, on the same `device` as training, with the windows of
-`val_params` and the library's other inference defaults, decoding down to a score of 0.175. Each point then
-takes the detection box that covers it (score at least 0.2, one detection per point, 3 to 9 m). A point
-without one gets a square of the area's median detected crown, which falls back to 4 m below 30 matches.
-Detections scoring at least 0.175 (`crown_ignore_score`) that overlap no label become ignore zones. They are
-not learned as background; weaker ones are, so that a spot the start model does not show cannot turn into a new
-visible box. The sized labels, the ignore zones and the counts are written to `out_dir/point_crowns/`, and
-`result.point_crowns` points there; a resumed run reuses them when the data, start weights and windows are
-the same. This turns on only when some tree points lack a usable diameter and the file labels them rather
-than masks them, i.e. when fewer than half of its tree points have a diameter. With ignore zones from a score of
-0.1, a fine-tune in Nungwi on these crowns gained +0.215 point F1 over the start model (unmapped crowns masked), level on point score with
-a fine-tune on crown boxes drawn by an agentic annotation tool; in Kakuma, whose crowns vary more in size, it
-gained +0.07.
+first detects trees over each train, val and test (`test_chips`) region, on the same `device` as training,
+with the windows of `val_params` and the library's other inference defaults, decoding down to a score of
+0.175. Each point then takes the detection box that covers it (score at least 0.2, one detection per point, 3
+to 9 m). A point without one gets a square of the area's median detected crown, which falls back to 4 m below
+30 matches. Detections scoring at least 0.175 (`crown_ignore_score`) that overlap no label become ignore
+zones. They are not learned as background; weaker ones are, so that a spot the start model does not show
+cannot turn into a new visible box. The sized labels, the ignore zones and the counts are written to
+`out_dir/point_crowns/`, and `result.point_crowns` points there; a resumed run reuses them when the data,
+start weights and windows are the same. This turns on only when some tree points lack a usable diameter and
+the file labels them rather than masks them, i.e. when fewer than half of its tree points have a diameter.
+With ignore zones from a score of 0.1, a fine-tune in Nungwi on these crowns gained +0.215 point F1 over the
+start model (unmapped crowns masked), level on point score with a fine-tune on crown boxes drawn by an agentic
+annotation tool; in Kakuma, whose crowns vary more in size, it gained +0.07.
 
 ## Integration tests
 

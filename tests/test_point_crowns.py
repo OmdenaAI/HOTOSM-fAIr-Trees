@@ -149,7 +149,10 @@ def test_size_point_labels_pertree_box_in_range():
     np.testing.assert_allclose(
         _utm_bounds(sized["features"][1]), [X0 + 98, Y0 - 2, X0 + 102, Y0 + 2], atol=0.01
     )
-    assert stats["pertree_boxes_kept"] == {"train": 1, "val": 0} and stats["pertree_rejected_size"] == 1
+    assert (
+        stats["pertree_boxes_kept"] == {"train": 1, "val": 0, "test": 0}
+        and stats["pertree_rejected_size"] == 1
+    )
 
 
 def test_size_point_labels_ignore_zone():
@@ -166,8 +169,8 @@ def test_size_point_labels_median_from_train_matches_only():
     trees, dets = _base()
     sized, _, stats = pc.size_point_labels(_fc(trees), dets)
     assert stats["median_m"] == pytest.approx(6.0, abs=0.01) and stats["fallback"] is False
-    assert stats["matched"] == {"train": 30, "val": 5}
-    assert stats["pertree_boxes_kept"] == {"train": 30, "val": 5}
+    assert stats["matched"] == {"train": 30, "val": 5, "test": 0}
+    assert stats["pertree_boxes_kept"] == {"train": 30, "val": 5, "test": 0}
     val = sized["features"][30]
     np.testing.assert_allclose(_utm_bounds(val), [X0 - 4, Y0 + 96, X0 + 4, Y0 + 104], atol=0.01)
 
@@ -191,7 +194,7 @@ def test_size_point_labels_box_over_two_points_sizes_neither():
     dets.append(_det(X0 + 6001, Y0, 8.0, 0.9))
     sized, _, stats = pc.size_point_labels(_fc(trees), dets)
     assert stats["skipped_multi_point_boxes"] == 1
-    assert stats["matched"] == {"train": 30, "val": 5} and stats["detections"] == 36
+    assert stats["matched"] == {"train": 30, "val": 5, "test": 0} and stats["detections"] == 36
     np.testing.assert_allclose(
         _utm_bounds(sized["features"][-2]), [X0 + 5997, Y0 - 3, X0 + 6003, Y0 + 3], atol=0.01
     )
@@ -464,6 +467,45 @@ def test_fine_tune_crown_ignore_score(
     assert {p.confidence_threshold for p in calls} == {decoded}
     ignore = json.loads((res.point_crowns / "ignore.geojson").read_text())["features"]
     assert sum(f["properties"]["score"] == pytest.approx(0.3) for f in ignore) == 2 * zones
+
+
+def test_fine_tune_test_chips_are_only_sized(
+    train_module, monkeypatch, write_oam_chip, geo, start_weights, tmp_path
+):
+    T = train_module
+    # train at tiles 0-2, val at 3, test at 6; the stub finds one tree and one free spot per mosaic
+    chips = [write_oam_chip(2**19 + i, 2**19, 20) for i in (0, 1, 2, 3, 6)]
+    labels = tmp_path / "labels.geojson"
+    points = [(40 + 256 * i, 120) for i in (0, 3, 6)]
+    trees = [geo.point_feature(p, tags={"natural": "tree"}) for p in points]
+    labels.write_text(json.dumps({"type": "FeatureCollection", "features": trees}))
+    calls, trained = [], []
+    _stub_detections(monkeypatch, calls)
+    real_train = T.train
+
+    def spy_train(cfg, train_regions, val_regions, **kw):
+        trained.extend(p for r in [*train_regions, *val_regions] for ps in r.chips.values() for p in ps)
+        return real_train(cfg, train_regions, val_regions, **kw)
+
+    monkeypatch.setattr(T, "train", spy_train)
+
+    def run(name, **kw):
+        folder = _fine_tune(
+            T, monkeypatch, chips[:4], labels, start_weights, tmp_path / name, point_crowns=True, **kw
+        ).point_crowns
+        return [
+            json.loads((folder / f).read_text()) for f in ("labels.geojson", "ignore.geojson", "stats.json")
+        ]
+
+    without, _, stats_without = run("without")
+    sized, ignore, stats = run("with", test_chips=chips[4:])
+    assert chips[4] not in trained
+    assert stats["matched"] == {"train": 1, "val": 1, "test": 1} and stats_without["matched"]["test"] == 0
+    assert stats["median_m"] == stats_without["median_m"]
+    # train and val labels are the same; the test tree takes its detection's box instead of the median square
+    assert sized["features"][:2] == without["features"][:2] and sized["features"][2] != without["features"][2]
+    east = max(x for f in ignore["features"] for x, _ in f["geometry"]["coordinates"][0])
+    assert east > trees[2]["geometry"]["coordinates"][0]  # the free spot on the test chip is an ignore zone
 
 
 def test_fine_tune_refuses_a_bad_crown_ignore_score(

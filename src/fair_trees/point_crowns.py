@@ -24,6 +24,7 @@ import numpy as np
 from pyproj import Transformer
 
 from fair_trees.dataset import DEFAULT_CROWN_M, Region, _label_of, crown_diameter_m
+from fair_trees.evaluate import points_in_boxes
 from fair_trees.georef import mosaic_px_to_4326_rings
 from fair_trees.params import InferenceParams
 from fair_trees.preprocess import mosaic_chips
@@ -34,7 +35,7 @@ IGNORE_SCORE = 0.175  # the score fAIr shows boxes at: a spot is ignored only wh
 MIN_MATCHES = 30  # train points matched by a detection needed to trust the median
 FALLBACK_M = DEFAULT_CROWN_M
 CLAMP_M = (3.0, 9.0)
-SPLITS = ("train", "val")
+SPLITS = ("train", "val", "test")
 
 Detection = tuple[np.ndarray, float, str]  # EPSG:4326 box [w, s, e, n], score, split
 
@@ -43,17 +44,6 @@ def box_size_m(boxes: np.ndarray) -> np.ndarray:
     """Per metric XYXY box, the mean of its width and height."""
     boxes = np.asarray(boxes, np.float64).reshape(-1, 4)
     return ((boxes[:, 2] - boxes[:, 0]) + (boxes[:, 3] - boxes[:, 1])) / 2
-
-
-def _inside(points: np.ndarray, boxes: np.ndarray) -> np.ndarray:
-    """(points, boxes) bool: point i inside box j, edges inclusive."""
-    x, y = points[:, None, 0], points[:, None, 1]
-    return (
-        (x >= boxes[None, :, 0])
-        & (x <= boxes[None, :, 2])
-        & (y >= boxes[None, :, 1])
-        & (y <= boxes[None, :, 3])
-    )
 
 
 def _on_labels(boxes: np.ndarray, label_boxes: np.ndarray) -> np.ndarray:
@@ -80,7 +70,7 @@ def match_crowns(points: np.ndarray, boxes: np.ndarray, scores: np.ndarray) -> n
     matched = np.full(len(points), -1, dtype=int)
     if len(points) == 0 or len(boxes) == 0:
         return matched
-    covers = _inside(points, boxes)  # (points, boxes)
+    covers = points_in_boxes(points, boxes)  # (points, boxes)
     single = covers.sum(axis=0) == 1
     for j in np.argsort(-np.asarray(scores, np.float64), kind="stable"):
         if single[j]:
@@ -203,12 +193,12 @@ def size_point_labels(
 ) -> tuple[dict, dict, dict]:
     """Crowns for a labels file's tree Points without a usable ``diameter_crown``, from detections.
 
-    ``detections``: (EPSG:4326 box ``[w, s, e, n]``, score, split ``"train"`` or ``"val"``). Returns the
+    ``detections``: (EPSG:4326 box ``[w, s, e, n]``, score, split, one of ``SPLITS``). Returns the
     labels GeoJSON with each such Point turned into a Polygon box (same properties; every other feature
     unchanged), the ignore GeoJSON of the unmapped crowns (those scoring at least ``ignore_score``, with
-    their ``score``) and the stats. Train and val
-    points are both matched; a point's split is that of the detection that sized it, and only train ones
-    set the median. Metric work happens in the UTM zone of the labels' centroid.
+    their ``score``) and the stats. Points of every split are matched; a point's split is that of the
+    detection that sized it, and only train ones set the median. Metric work happens in the UTM zone of the
+    labels' centroid.
     """
     features = labels.get("features", [])
     tree_points = {}  # feature index -> (lon, lat, diameter or None)
@@ -242,7 +232,7 @@ def size_point_labels(
     sizing = np.flatnonzero(scores >= SIZE_SCORE)
     # a box over two or more tree points (sized or not) sizes none of them
     multi = (
-        _inside(all_xy, det_utm[sizing]).sum(axis=0) >= 2
+        points_in_boxes(all_xy, det_utm[sizing]).sum(axis=0) >= 2
         if len(all_xy) and len(sizing)
         else np.zeros(0, bool)
     )
